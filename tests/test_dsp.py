@@ -2,7 +2,10 @@
 # This file is part of Crypt Sound. See LICENSE for terms; provided without warranty.
 import numpy as np
 import pytest
-from crypt_sound.dsp import RATE, BLOCK, PAYLOAD, START, WIDTH, Scrambler, StreamDecoder
+from crypt_sound.dsp import (
+    RATE, HIDDEN_RATE, COVER_GAIN, BLOCK, PAYLOAD, START, WIDTH,
+    HiddenScrambler, Scrambler, StreamDecoder,
+)
 
 
 def music(seconds=4):
@@ -114,3 +117,27 @@ def test_cs2_silence_and_invalid_input(codec):
     assert not np.any(codec.decode(packet))
     with pytest.raises(ValueError, match='Non-finite'):
         codec.encode(np.full((RATE, 2), np.nan))
+
+
+def test_hidden_spectrum_and_native_sample_sync(codec):
+    original = music(1)
+    time = np.arange(HIDDEN_RATE) / HIDDEN_RATE
+    cover = np.column_stack((.9 * np.sin(2*np.pi*773*time),
+                             .8 * np.sin(2*np.pi*1249*time))).astype(np.float32)
+    hidden = HiddenScrambler(codec)
+    packet = hidden.encode(original, cover)
+    high = packet - COVER_GAIN * cover
+    power = abs(np.fft.rfft(high, axis=0))**2
+    split = RATE // 2
+    assert power[:split + 1].sum() / power[split + 1:].sum() < 1e-8
+
+    # An odd native-sample offset must not invert the carrier during decoding.
+    leading = np.zeros((4879, 2), np.float32)
+    shifted = np.concatenate((leading, packet, packet))
+    chunks = np.split(shifted, [4969, 9000, 28001, 99671, 115001])
+    decoder = StreamDecoder(hidden)
+    restored = [block for chunk in chunks for block in decoder.feed(chunk)]
+    assert len(restored) == 2
+    assert decoder.discarded == len(leading)
+    reference = codec.decode(codec.encode(original))
+    assert min(snr(reference, block) for block in restored) > 42

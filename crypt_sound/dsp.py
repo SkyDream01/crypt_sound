@@ -8,9 +8,10 @@ repeated content still leak. Only negative CS2 pilots are accepted.
 import hashlib
 import numpy as np
 from scipy.fft import dct, idct
-from scipy.signal import chirp, fftconvolve, resample
+from scipy.signal import chirp, fftconvolve, firwin, resample, resample_poly
 
 RATE = 48000
+HIDDEN_RATE = 2 * RATE
 CHANNELS = 2
 PCM24_SCALE = 1 << 23
 BLOCK = 1024
@@ -28,6 +29,24 @@ BAND_SALT = bytes.fromhex("63727970742d736f756e642d435331")
 _t = np.arange(PILOT_SIZE) / RATE
 PILOT = (chirp(_t, f0=900, f1=8500, t1=_t[-1], method="linear")
          * np.hanning(PILOT_SIZE) * 0.65).astype(np.float32)
+HIDDEN_GAIN = 0.35
+COVER_GAIN = 0.5
+# Leave a transition band around 24 kHz. Alternating the sample signs moves
+# DC to Nyquist and flips the low-pass filter into the matching high-pass.
+HIDDEN_LOWPASS = firwin(257, 22800, fs=HIDDEN_RATE, window=("kaiser", 8.6)).astype(np.float32)
+HIDDEN_HIGHPASS = HIDDEN_LOWPASS.copy()
+HIDDEN_HIGHPASS[1::2] *= -1
+
+
+def _to_hidden_band(audio):
+    carrier = resample_poly(audio, 2, 1, axis=0, window=HIDDEN_LOWPASS)
+    carrier[1::2] *= -1
+    return carrier
+
+
+# The reversed sweep distinguishes the hidden pilot from regular CS2 even
+# after translating both to the same baseband.
+HIDDEN_PILOT = _to_hidden_band(PILOT[::-1])
 
 
 def pcm24_samples(audio):
@@ -38,6 +57,10 @@ def pcm24_samples(audio):
 
 
 class Scrambler:
+    rate = RATE
+    pilot = PILOT
+    mode = "standard"
+
     def __init__(self, password: str):
         if not password or len(password) > 1024:
             raise ValueError("密钥不能为空，且不能超过 1024 字符")
@@ -91,14 +114,47 @@ class Scrambler:
     def decode(self, packet):
         if np.sum(packet[:PILOT_SIZE] * PILOT[:, None]) >= 0:
             raise ValueError("Only CS2 packets are supported")
+        return self._decode_payload(packet)
+
+    def _decode_payload(self, packet):
         data = packet[START:START+PAYLOAD] / GAIN
         return resample(self.transform(data, inverse=True), RATE).astype(np.float32)
+
+
+class HiddenScrambler:
+    """Carry CS2 in the upper half of the 96 kHz spectrum."""
+    rate = HIDDEN_RATE
+    pilot = HIDDEN_PILOT
+    mode = "hidden"
+
+    def __init__(self, scrambler):
+        self.scrambler = scrambler
+
+    def encode(self, audio, cover):
+        if cover.shape != (HIDDEN_RATE, CHANNELS) or not np.isfinite(cover).all():
+            raise ValueError("伪装音频需要已低通的 96 kHz 双声道 PCM")
+        packet = self.scrambler.encode(audio)
+        packet[:PILOT_SIZE] = -PILOT[::-1, None]
+        combined = COVER_GAIN * cover + HIDDEN_GAIN * _to_hidden_band(packet)
+        if np.max(np.abs(combined)) > 1:
+            raise ValueError("混合后峰值溢出，请先降低源音频或伪装音频音量")
+        return combined
+
+    def decode(self, packet):
+        if np.sum(packet[:len(self.pilot)] * self.pilot[:, None]) >= 0:
+            raise ValueError("未检测到隐藏 CS2 导频")
+        baseband = packet.copy()
+        baseband[1::2] *= -1
+        baseband = resample_poly(baseband, 1, 2, axis=0, window=HIDDEN_LOWPASS)
+        return self.scrambler._decode_payload(baseband / HIDDEN_GAIN)
 
 
 class StreamDecoder:
     """Bounded incremental decoder; reacquires sync after seeking or dropped input."""
     def __init__(self, scrambler):
         self.scrambler = scrambler
+        self.rate = scrambler.rate
+        self.mode = scrambler.mode
         self.buffer = np.empty((0, CHANNELS), np.float32)
         self.locked = False
         self.packets = 0
@@ -106,41 +162,49 @@ class StreamDecoder:
 
     def feed(self, audio):
         audio = np.asarray(audio, np.float32)
-        if audio.ndim != 2 or audio.shape[1] != CHANNELS or len(audio) > RATE * 4:
+        if audio.ndim != 2 or audio.shape[1] != CHANNELS or len(audio) > self.rate * 4:
             raise ValueError("Invalid PCM shape or oversized input")
         if not np.isfinite(audio).all():
             raise ValueError("Non-finite PCM")
         self.buffer = np.concatenate((self.buffer, audio))
         output = []
-        while len(self.buffer) >= PILOT_SIZE:
+        pilot = self.scrambler.pilot
+        size = len(pilot)
+        while len(self.buffer) >= size:
             if not self.locked:
                 mono = self.buffer.mean(axis=1)
-                corr = fftconvolve(mono, PILOT[::-1], mode="valid")
-                energy = np.maximum(fftconvolve(mono*mono, np.ones(PILOT_SIZE), mode="valid"), 1e-12)
-                score = np.abs(corr) / np.sqrt(energy * np.dot(PILOT, PILOT))
+                if self.mode == "hidden":
+                    mono = fftconvolve(mono.astype(np.float64), HIDDEN_HIGHPASS, mode="same")
+                corr = fftconvolve(mono, pilot[::-1], mode="valid")
+                energy = np.maximum(fftconvolve(mono*mono, np.ones(size), mode="valid"), 1e-12)
+                score = np.abs(corr) / np.sqrt(energy * np.dot(pilot, pilot))
                 candidates = np.flatnonzero(score > 0.72)
                 if not len(candidates):
-                    n = max(0, len(self.buffer) - PILOT_SIZE + 1)
+                    n = len(self.buffer) - size + 1
                     self.buffer = self.buffer[n:]
                     self.discarded += n
                     break
                 # Select the peak around the first match, never skip an earlier packet.
                 first = int(candidates[0])
-                end = min(first + 128, len(score))
+                end = first + 128 * self.rate // RATE
+                if end > len(score):
+                    self.buffer = self.buffer[first:]
+                    self.discarded += first
+                    break
                 offset = first + int(np.argmax(score[first:end]))
                 # Find the true peak before checking polarity; a positive pilot
                 # has negative sidelobes that must not be mistaken for CS2.
                 if corr[offset] >= 0:
-                    self.buffer = self.buffer[offset + PILOT_SIZE:]
-                    self.discarded += offset + PILOT_SIZE
+                    self.buffer = self.buffer[offset + size:]
+                    self.discarded += offset + size
                     continue
                 self.buffer = self.buffer[offset:]
                 self.discarded += offset
                 self.locked = True
-            if len(self.buffer) < RATE:
+            if len(self.buffer) < self.rate:
                 break
-            output.append(self.scrambler.decode(self.buffer[:RATE]))
-            self.buffer = self.buffer[RATE:]
+            output.append(self.scrambler.decode(self.buffer[:self.rate]))
+            self.buffer = self.buffer[self.rate:]
             self.packets += 1
             self.locked = False
         return output

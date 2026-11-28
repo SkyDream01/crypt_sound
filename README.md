@@ -11,10 +11,12 @@
 ## 功能与状态
 
 - 文件编码、离线恢复、本地网页工作台；支持 WAV 音频以及 MP4 / MKV 视频音轨替换。
-- B 站普通视频与分 P 的独立油猴解码，无需播放端安装 Python 或本地服务。
-- 仅支持 CS2；现有 CS2 文件与密钥保持兼容。
-- 维护者已完成 **B 站端到端验证**；本地测试覆盖 PCM、AAC、Opus 和 Python / JavaScript 兼容性。验证范围及复现方式见[验证说明](docs/VALIDATION.md)。
-- 油猴先下载完整音轨，再边解密边播放；当前限制为单 P 最长 15 分钟、音轨最大 96 MB。平台接口变化或转码处理仍可能影响可用性。
+- 可分别提供视频、待加密音频和伪装音频。两路音频按原格式读入，统一转为 48 kHz／24 位双声道 PCM。
+- 文件处理支持普通 48 kHz 和隐藏 96 kHz 两种模式。隐藏模式在低频播放伪装音频，在超声波段携带 CS2 信息。离线解码自动识别。
+- B 站普通视频与分 P 的独立油猴解码，自动识别两种模式。隐藏模式要求平台提供保留超声频带的音轨。
+- 现有普通 CS2 文件与密钥保持兼容。
+- 维护者已完成普通模式的 **B 站端到端验证**。普通与隐藏模式均有本地 Python / JavaScript 兼容性测试。验证范围及复现方式见[验证说明](docs/VALIDATION.md)。
+- 油猴先下载完整音轨，再边解密边播放。单 P 最长 15 分钟，单条音轨最大 500 MB。平台接口变化或转码处理仍可能影响可用性。
 
 ## 免责声明
 
@@ -40,13 +42,20 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m crypt_sound encode "输入.mp4" "上传版.mp4"
 .\.venv\Scripts\python.exe -m crypt_sound decode "上传版.mp4" "恢复.wav"
 
+# 隐藏模式，输出 96 kHz 无损载波
+.\.venv\Scripts\python.exe -m crypt_sound encode "真实.wav" "载波.wav" --cover "伪装.wav"
+.\.venv\Scripts\python.exe -m crypt_sound decode "载波.wav" "隐藏音轨恢复.wav"
+
+# 画面、待加密音频和伪装音频来自三个独立文件
+.\.venv\Scripts\python.exe -m crypt_sound encode "真实.flac" "载波.mkv" --video "画面.mp4" --cover "伪装.wav"
+
 # 打开本地网页工作台
 .\.venv\Scripts\python.exe -m crypt_sound serve --open-browser
 ```
 
 Linux / macOS 使用 .venv/bin/python 代替上述 Python 路径。Windows 完成环境安装后也可双击 start_gui.bat。
 
-将 [crypt-sound.user.js](userscript/crypt-sound.user.js) 导入 Tampermonkey，刷新 B 站视频页，点击“音轨解码”，在独立窗口输入密钥并解析音频。详细权限、播放操作、命令参数和限制见[使用指南](docs/USAGE.md)。
+将 [crypt-sound.user.js](userscript/crypt-sound.user.js) 导入 Tampermonkey，刷新 B 站视频页，点击右下角的“音轨解码”，在当前页面的面板中输入密钥并解析音频。详细权限、播放操作、命令参数和限制见[使用指南](docs/USAGE.md)。
 
 ## 文档
 

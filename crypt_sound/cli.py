@@ -34,6 +34,9 @@ def main():
         cmd.add_argument("input", type=Path)
         cmd.add_argument("output", type=Path)
         cmd.add_argument("--key-file", type=Path, help="读取 UTF-8 密钥文件，去除尾部换行")
+        if name == "encode":
+            cmd.add_argument("--video", type=Path, help="从独立视频复制画面，待加密音频从 input 读取")
+            cmd.add_argument("--cover", type=Path, help="指定伪装音频，启用 96 kHz 隐藏模式")
     serve = sub.add_parser("serve")
     serve.add_argument("--port", type=int, default=8765)
     serve.add_argument("--open-browser", action="store_true", help="服务启动后自动打开本地工作台")
@@ -55,11 +58,11 @@ def main():
         key = args.key_file.read_text(encoding="utf-8-sig").rstrip("\r\n") if args.key_file else getpass.getpass("音轨密钥：")
         codec = Scrambler(key)
         if args.command == "encode":
-            encode_file(args.input, args.output, codec)
+            encode_file(args.input, args.output, codec, cover=args.cover, video=args.video)
         else:
-            decoder = StreamDecoder(codec)
-            decode_file(args.input, args.output, decoder)
-            print(f"已恢复 {decoder.packets} 个一秒音频包")
+            decoder = decode_file(args.input, args.output, StreamDecoder(codec))
+            carrier = "隐藏 CS2 · 96 kHz" if decoder.mode == "hidden" else "普通 CS2"
+            print(f"识别为 {carrier}，已恢复 {decoder.packets} 个一秒音频包")
         print(f"完成：{args.output.resolve()}")
     except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"错误：{exc}\n")

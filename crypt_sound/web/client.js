@@ -6,6 +6,17 @@ const status = text => { $('status').textContent = text; };
 $('token').value = location.hash.slice(1);
 history.replaceState(null, '', location.pathname);
 
+const encryptMode = $('encrypt-mode');
+const coverInput = $('encrypt-cover');
+const videoInput = $('encrypt-video');
+function updateCoverField() {
+  const hiddenMode = encryptMode.value === 'hidden';
+  $('encrypt-cover-fields').hidden = !hiddenMode;
+  coverInput.disabled = !hiddenMode;
+}
+encryptMode.addEventListener('change', updateCoverField);
+updateCoverField();
+
 function formatSize(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -70,17 +81,36 @@ for (const mode of ['encrypt', 'decrypt']) {
 
   form.addEventListener('submit', event => {
     event.preventDefault();
-    const file = input.files[0];
+    const encoding = mode === 'encrypt';
+    const selected = input.files[0];
+    const video = encoding ? videoInput.files[0] : null;
+    const file = selected || video;
+    const separateVideo = selected ? video : null;
+    const hiddenMode = encoding && encryptMode.value === 'hidden';
+    const cover = hiddenMode ? coverInput.files[0] : null;
     const key = $(`${mode}-key`).value;
     const token = $('token').value;
-    if (!file) { formStatus.textContent = '请先选择文件。'; return; }
+    if (!file?.size) {
+      formStatus.textContent = encoding ? '请选择非空的待加密音频或视频。' : '请选择一个非空文件。'; return;
+    }
+    if (separateVideo && !separateVideo.size) { formStatus.textContent = '请选择一个非空视频。'; return; }
+    if (hiddenMode && !cover?.size) { formStatus.textContent = '请选择一段非空伪装音频。'; return; }
     if (!key) { formStatus.textContent = '请填写音轨密钥。'; return; }
     if (!token) { formStatus.textContent = '请填写启动服务时显示的本地访问令牌。'; $('token').focus(); return; }
-    if (file.size > 2 * 1024 * 1024 * 1024) { formStatus.textContent = '文件超过 2 GB 限制。'; return; }
+    const uploads = [file, cover, separateVideo].filter(Boolean);
+    if (uploads.reduce((size, material) => size + material.size, 0) > 2 * 1024 * 1024 * 1024) {
+      formStatus.textContent = '上传文件合计超过 2 GB 限制。'; return;
+    }
 
-    const action = mode === 'encrypt' ? '加密' : '解密';
+    const action = encoding ? '加密' : '解密';
     const xhr = new XMLHttpRequest();
-    const query = new URLSearchParams({mode: mode === 'encrypt' ? 'encode' : 'decode', filename: file.name});
+    const query = new URLSearchParams({mode: encoding ? 'encode' : 'decode', filename: file.name});
+    if (encoding) query.set('source_kind', selected ? 'audio' : 'video');
+    if (uploads.length > 1) query.set('source_bytes', file.size);
+    if (separateVideo) {
+      query.set('video_filename', separateVideo.name);
+      if (cover) query.set('cover_bytes', cover.size);
+    }
     const encodedKey = btoa(String.fromCharCode(...new TextEncoder().encode(key)));
     button.disabled = true;
     download.hidden = true;
@@ -127,7 +157,8 @@ for (const mode of ['encrypt', 'decrypt']) {
       download.textContent = `下载 ${result.filename}`;
       download.hidden = false;
       progressWrap.hidden = true;
-      formStatus.textContent = `${action}完成，请点击下方链接下载结果。`;
+      const carrier = result.carrier_mode === 'hidden' ? '隐藏模式 · 96 kHz' : '普通模式';
+      formStatus.textContent = `${action}完成（${carrier}），可下载结果。`;
       button.disabled = false;
     });
     xhr.addEventListener('error', () => {
@@ -138,7 +169,7 @@ for (const mode of ['encrypt', 'decrypt']) {
       formStatus.textContent = '处理已取消。';
       button.disabled = false;
     });
-    xhr.send(file);
+    xhr.send(uploads.length > 1 ? new Blob(uploads) : file);
   });
 }
 

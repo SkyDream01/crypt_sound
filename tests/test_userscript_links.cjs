@@ -21,6 +21,15 @@ test('prefer highest bandwidth audio and retain backups, support both API field 
   ]}}}), [primary,'https://c.bilivideo.com/backup','https://d.bilivideo.net/mid','https://e.bilivideo.com/mid','https://b.bilivideo.cn/low']);
 });
 
+test('prefer offered lossless DASH track and retain ordinary alternatives', () => {
+  const lossless = {base_url:'https://a.bilivideo.com/flac', backupUrl:['https://b.bilivideo.cn/flac']};
+  const audio = [{baseUrl:'https://a.bilivideo.com/aac',bandwidth:192000}];
+  assert.deepEqual(audioCandidates({code:0,data:{dash:{audio,flac:{audio:lossless}}}}),
+    [lossless.base_url,...lossless.backupUrl,audio[0].baseUrl]);
+  assert.deepEqual(audioCandidates({code:0,data:{dash:{flac:{audio:lossless}}}}),
+    [lossless.base_url,...lossless.backupUrl]);
+});
+
 test('reject API errors, missing DASH and untrusted media URLs', () => {
   assert.throws(() => audioCandidates({code:-403,message:'denied'}), /denied/);
   assert.throws(() => audioCandidates({code:0,data:{durl:[{url:'video.mp4'}]}}), /DASH/);
@@ -36,9 +45,22 @@ test('released userscript uses direct requests and contains no recording API', (
   assert.match(source, /x\/player\/wbi\/playurl/);
 });
 
-function browserHarness({holdDownload = false, playError = null, nativeStatus = null, embedded = null, nativeCors = false, cdnStatus = null, manualWorker = false, seconds = 1} = {}) {
+function browserHarness({holdDownload = false, playError = null, nativeStatus = null, embedded = null, nativeCors = false, cdnStatus = null, manualWorker = false, seconds = 1, wide = false} = {}) {
   const fs = require('node:fs'), vm = require('node:vm');
-  const elements = Object.fromEntries(['key','start','stop','status','volume'].map(id => [id,{value:id==='key'?'test':id==='volume'?'0.35':'',style:{}}]));
+  const nodes = [], windowEvents = new Map();
+  let focused;
+  class Element {
+    constructor(tag) { this.tag=tag; this.attributes={}; this.children=[]; this.value=''; this.disabled=false; }
+    setAttribute(name,value) {
+      this.attributes[name]=value;
+      if (name==='disabled' || name==='hidden') this[name]=true;
+      if (name==='value') this.value=value;
+    }
+    attachShadow() { return this.root=new Element('#shadow-root'); }
+    append(...children) { this.children.push(...children); }
+    focus() { focused=this; }
+    addEventListener() {}
+  }
   const events = new Map(), timers = [], requests = [], sources = [];
   const video = {muted:false,paused:false,currentTime:0,playbackRate:1,readyState:4,
     pause() { this.paused = true; },
@@ -47,31 +69,34 @@ function browserHarness({holdDownload = false, playError = null, nativeStatus = 
     removeEventListener(name,fn) { events.get(name)?.delete(fn); }};
   const emit = name => { for (const fn of events.get(name) || []) fn(); };
   let worker, aborted = false;
-  const input = {length:48000*seconds,duration:seconds,numberOfChannels:2,getChannelData:() => new Float32Array(48000*seconds)};
+  const input = rate => ({sampleRate:rate,length:rate*seconds,duration:seconds,numberOfChannels:2,getChannelData:() => new Float32Array(rate*seconds)});
   class AudioContext {
     constructor() { this.sampleRate=48000; this.state='running'; this.currentTime=0; }
     async resume() {}
     async close() { this.state='closed'; }
-    async decodeAudioData() { return input; }
+    async decodeAudioData() { return input(this.sampleRate); }
     createBuffer(ch,n,rate) { const data=Array.from({length:ch},()=>new Float32Array(n)); return {duration:n/rate,getChannelData:c=>data[c]}; }
     createGain() { return {gain:{value:0},connect(){}}; }
     createBufferSource() { const node={playbackRate:{},connect(){},start(t,offset){this.when=t;this.offset=offset;},stop(){this.stopped=true;}}; sources.push(node); return node; }
   }
   class Worker {
     constructor() { worker=this; }
-    postMessage(data) { if (manualWorker) return; queueMicrotask(() => {
+    postMessage(data) { (this.messages ||= []).push(data); if (manualWorker) return; queueMicrotask(() => {
       if (this.terminated) return;
       if (data.key) this.onmessage({data:{ready:true}});
       else { this.onmessage({data:{pcm:new Float32Array(96000).buffer,start:0}}); this.onmessage({data:{ack:true,packets:1,frontier:48000}}); }
     }); }
     terminate() { this.terminated=true; }
   }
-  const doc={body:{style:{}},getElementById:id=>elements[id]};
-  const popup={document:doc,AudioContext,addEventListener(){}};
+  const document={querySelector:()=>video,body:new Element('body'),
+    createElement:tag=>{const node=new Element(tag); nodes.push(node); return node;}};
+  const window={AudioContext,addEventListener:(name,fn)=>windowEvents.set(name,fn)};
+  if (wide) window.OfflineAudioContext=class extends AudioContext {
+    constructor(channels, length, rate) { super(); this.sampleRate=rate; }
+  };
   const location={href:'https://www.bilibili.com/video/BV123?p=2'};
   const context={URL,Blob,AbortController,Float32Array,TextEncoder,Worker,console,location,setTimeout,clearTimeout,unsafeWindow:embedded || {},
-    window:{open:()=>popup,addEventListener(){}},
-    document:{querySelector:()=>video,createElement:()=>({style:{},addEventListener(){}}),body:{appendChild(){}}},
+    document,window,CSSStyleSheet:class { replaceSync() {} },
     GM_registerMenuCommand:(name,fn)=>{ context.open=fn; },
     setInterval:fn=>{timers.push(fn);return timers.length;},clearInterval(){},
     GM_xmlhttpRequest:options=>{
@@ -102,14 +127,55 @@ function browserHarness({holdDownload = false, playError = null, nativeStatus = 
     return {ok:false,status:nativeStatus};
   };
   vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../userscript/crypt-sound.user.js'),'utf8'),context);
+  const find = (name,value) => nodes.find(node => node.attributes[name]===value);
+  const form=nodes.find(node=>node.tag==='form');
+  const elements={key:find('id','key'),start:find('type','submit'),stop:nodes.find(node=>node.textContent==='停止'),
+    status:find('role','status'),volume:find('type','range'),panel:find('id','panel'),
+    launcher:find('class','launcher'),collapse:find('class','collapse')};
   context.open();
-  return {elements,video,emit,timers,requests,nativeRequests,sources,location,get worker(){return worker;},get aborted(){return aborted;}};
+  elements.key.value='test';
+  return {elements,video,emit,timers,requests,nativeRequests,sources,location,open:context.open,
+    pagehide:windowEvents.get('pagehide'),submit:()=>form.onsubmit({preventDefault(){}}),
+    get focused(){return focused;},get worker(){return worker;},get aborted(){return aborted;}};
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
+test('collapse clears unsubmitted keys and keeps active decoding until stop or page leave', async () => {
+  const h=browserHarness({holdDownload:true});
+  const {key,panel,launcher,collapse,start,stop,status}=h.elements;
+  assert.equal(panel.hidden,false);
+  assert.equal(h.focused,key);
+  collapse.onclick();
+  assert.equal(panel.hidden,true);
+  assert.equal(key.value,'');
+  assert.equal(launcher.attributes['aria-expanded'],'false');
+  assert.equal(h.focused,launcher);
+  launcher.onclick();
+  key.value='声音🔑';
+  const starting=h.submit();
+  await flush();
+  assert.equal(key.value,'');
+  assert.equal(start.disabled,true);
+  assert.equal(h.video.muted,true);
+  const requestCount=h.requests.length;
+  await h.submit();
+  assert.equal(h.requests.length,requestCount);
+  collapse.onclick();
+  assert.equal(h.aborted,false);
+  assert.equal(h.video.muted,true);
+  h.open();
+  assert.equal(panel.hidden,false);
+  assert.equal(h.focused,stop);
+  h.pagehide();
+  await starting;
+  assert.equal(h.aborted,true);
+  assert.equal(h.video.muted,false);
+  assert.match(status.textContent,/页面已离开/);
+});
+
 test('direct download uses selected CID and fallback, playback follows video and stop restores mute', async () => {
   const h=browserHarness();
-  await h.elements.start.onclick(); await flush();
+  await h.submit(); await flush();
   assert.match(h.requests[2].url,/cid=20&/);
   assert.equal(h.requests.length,5);
   assert.equal(h.requests[3].anonymous,false);
@@ -132,7 +198,7 @@ test('direct download uses selected CID and fallback, playback follows video and
 
 test('cancel aborts a pending audio request and does not start a stale session', async () => {
   const h=browserHarness({holdDownload:true});
-  const starting=h.elements.start.onclick(); await flush();
+  const starting=h.submit(); await flush();
   assert.equal(h.requests.length,4);
   h.elements.stop.onclick(); await starting;
   assert.equal(h.aborted,true);
@@ -141,8 +207,42 @@ test('cancel aborts a pending audio request and does not start a stale session',
   assert.equal(h.elements.status.textContent,'已停止');
 });
 
+test('accept an audio track at the 500 MB download limit', async () => {
+  const h=browserHarness({embedded:embeddedPage(),holdDownload:true});
+  const starting=h.submit();
+  await flush();
+  const limit=500*1024*1024, download=h.requests[0];
+  assert.equal(download.timeout,600000);
+  download.onprogress({loaded:limit,total:limit});
+  assert.match(h.elements.status.textContent,/500\.0 MB/);
+  assert.equal(h.aborted,false);
+  // Only the size check is under test. The mock decoder doesn't need audio bytes.
+  download.onload({status:200,response:{byteLength:limit}});
+  await starting; await flush();
+  assert.match(h.elements.status.textContent,/已恢复 1 秒/);
+  h.elements.stop.onclick();
+});
+
+test('abort oversized downloads and reject an oversized completed audio track', async () => {
+  const limit=500*1024*1024;
+  for (const [event,result,aborts] of [
+    ['onprogress',{loaded:1,total:limit+1},true],
+    ['onprogress',{loaded:limit+1,total:0},true],
+    ['onload',{status:200,response:{byteLength:limit+1}},false],
+  ]) {
+    const h=browserHarness({embedded:embeddedPage(),holdDownload:true});
+    const starting=h.submit();
+    await flush();
+    h.requests[0][event](result);
+    await starting; await flush();
+    assert.match(h.elements.status.textContent,/音轨超过 500 MB/);
+    assert.equal(h.aborted,aborts);
+    assert.equal(h.worker,undefined);
+  }
+});
+
 test('changing part ends the session and restores mute', async () => {
-  const h=browserHarness(); await h.elements.start.onclick(); await flush();
+  const h=browserHarness(); await h.submit(); await flush();
   h.location.href='https://www.bilibili.com/video/BV123?p=3'; h.timers[0]();
   assert.equal(h.video.muted,false);
   assert.match(h.elements.status.textContent,/分 P 已切换/);
@@ -168,7 +268,7 @@ test('WBI uses current nav keys, sorted and sanitized parameters and a timestamp
 });
 
 test('playback requests carry WBI signature, DASH options and the page Referer', async () => {
-  const h=browserHarness(); await h.elements.start.onclick(); await flush();
+  const h=browserHarness(); await h.submit(); await flush();
   const request=h.requests.find(r=>r.url.includes('/wbi/playurl'));
   const url=new URL(request.url);
   assert.match(url.searchParams.get('w_rid'),/^[a-f0-9]{32}$/);
@@ -182,7 +282,7 @@ test('playback requests carry WBI signature, DASH options and the page Referer',
 
 test('API request errors preserve the numeric code and restore the player', async () => {
   const h=browserHarness({playError:{code:-400,message:'请求错误'}});
-  await h.elements.start.onclick(); await flush();
+  await h.submit(); await flush();
   assert.match(h.elements.status.textContent,/code=-400.*请求错误/);
   assert.equal(h.video.muted,false);
   assert.equal(h.elements.start.disabled,false);
@@ -196,7 +296,7 @@ const embeddedPage = () => ({
 
 test('fresh matching page playback info avoids all API requests', async () => {
   const h=browserHarness({embedded:embeddedPage()});
-  await h.elements.start.onclick(); await flush();
+  await h.submit(); await flush();
   assert.equal(h.requests.length,1);
   assert.match(h.requests[0].url,/\/embedded/);
   assert.match(h.elements.status.textContent,/已恢复 1 秒/);
@@ -216,7 +316,7 @@ test('page snapshot rejects mismatched video and CID, and copies rather than ret
 
 test('native API HTTP 412 is labeled and never retried through GM', async () => {
   const h=browserHarness({nativeStatus:412});
-  await h.elements.start.onclick(); await flush();
+  await h.submit(); await flush();
   assert.equal(h.nativeRequests.length,1);
   assert.equal(h.nativeRequests[0].options.credentials,'include');
   assert.equal(h.requests.length,0);
@@ -227,7 +327,7 @@ test('native API HTTP 412 is labeled and never retried through GM', async () => 
 
 test('CORS failure falls back to GM but does not discard cookies or Referer', async () => {
   const h=browserHarness({nativeCors:true});
-  await h.elements.start.onclick(); await flush();
+  await h.submit(); await flush();
   assert.equal(h.nativeRequests.length,3);
   assert.equal(h.requests.length,5);
   assert.equal(h.requests[0].anonymous,false);
@@ -238,7 +338,7 @@ test('CORS failure falls back to GM but does not discard cookies or Referer', as
 
 test('CDN 412 labels its host without exposing signed URLs, and cleans up', async () => {
   const h=browserHarness({embedded:embeddedPage(),cdnStatus:412});
-  await h.elements.start.onclick(); await flush();
+  await h.submit(); await flush();
   assert.equal(h.requests.length,1);
   assert.match(h.elements.status.textContent,/音频 CDN.*HTTP 412.*a.bilivideo.com/);
   assert.doesNotMatch(h.elements.status.textContent,/do-not-log|token=/);
@@ -253,7 +353,7 @@ test('HTTP diagnostics distinguish WBI and playback failures', () => {
 
 test('successful browser API requests use GM only for binary CDN download', async () => {
   const h=browserHarness({nativeStatus:200});
-  await h.elements.start.onclick(); await flush();
+  await h.submit(); await flush();
   assert.equal(h.nativeRequests.length,3);
   assert.equal(h.requests.length,1);
   assert.equal(h.requests[0].responseType,'arraybuffer');
@@ -264,7 +364,7 @@ test('successful browser API requests use GM only for binary CDN download', asyn
 
 test('plays completed PCM before worker finishes; seek waits then resumes; stop ignores stale packets', async () => {
   const h=browserHarness({manualWorker:true,seconds:4});
-  await h.elements.start.onclick();
+  await h.submit();
   const send=data=>h.worker.onmessage({data});
   send({ready:true});
   const packet=start=>send({pcm:new Float32Array(96000).fill(0.25).buffer,start});
@@ -293,7 +393,7 @@ test('plays completed PCM before worker finishes; seek waits then resumes; stop 
 
 test('underrun pauses and resumes, completion schedules the tail, user pause stays paused', async () => {
   const h=browserHarness({manualWorker:true,seconds:3.25});
-  await h.elements.start.onclick();
+  await h.submit();
   const send=data=>h.worker.onmessage({data});
   const packet=start=>send({pcm:new Float32Array(96000).buffer,start});
   send({ready:true}); packet(0); send({ack:true,packets:1,frontier:48000});
@@ -311,5 +411,30 @@ test('underrun pauses and resumes, completion schedules the tail, user pause sta
   assert.equal(h.video.paused,true);
   h.video.currentTime=3; h.video.paused=false; h.emit('playing');
   assert.equal(h.sources.at(-1).buffer.duration,0.25);
+  h.elements.stop.onclick();
+});
+
+test('pass 96 kHz PCM to the worker, try another track without a pilot and play in 48 kHz timing', async () => {
+  const page=embeddedPage();
+  const dash=page.__playinfo__.data.dash;
+  dash.flac={audio:{baseUrl:'https://a.bilivideo.com/flac'}};
+  const h=browserHarness({manualWorker:true,wide:true,embedded:page});
+  await h.submit();
+  const first=h.worker;
+  assert.match(h.requests[0].url,/\/flac$/);
+  assert.equal(first.messages[0].rate,96000);
+  first.onmessage({data:{ready:true}});
+  assert.equal(first.messages[1].pcm.byteLength,96000*2*4);
+  first.onmessage({data:{ack:true,packets:0,frontier:0}});
+  await flush();
+  assert.equal(first.terminated,true);
+  assert.match(h.requests[1].url,/\/embedded/);
+  const send=data=>h.worker.onmessage({data});
+  send({ready:true});
+  send({pcm:new Float32Array(96000).buffer,start:0});
+  send({ack:true,mode:'hidden',packets:1,frontier:48000});
+  assert.match(h.elements.status.textContent,/隐藏 CS2.*已恢复 1 秒/);
+  h.video.paused=false; h.emit('playing');
+  assert.equal(h.sources.at(-1).buffer.duration,1);
   h.elements.stop.onclick();
 });

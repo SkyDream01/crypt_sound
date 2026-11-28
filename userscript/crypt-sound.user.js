@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         Crypt Sound Bilibili 独立解码
 // @namespace    crypt-sound.local
-// @version      0.5.0
+// @version      0.6.2
 // @license      GPL-3.0-only
-// @description  浏览器内独立恢复 CS2 音轨，无需 Python、本地服务或外部依赖
+// @description  浏览器内自动识别并恢复普通和隐藏 CS2 音轨
 // @match        https://www.bilibili.com/*
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
@@ -18,8 +18,12 @@
 // This file is part of Crypt Sound. See LICENSE for terms; provided without warranty.
 'use strict';
 
-const MAX_AUDIO_BYTES = 96 * 1024 * 1024;
+const BYTES_PER_MIB = 1024 * 1024;
+const MAX_AUDIO_MIB = 500;
+const MAX_AUDIO_BYTES = MAX_AUDIO_MIB * BYTES_PER_MIB;
 const MAX_AUDIO_SECONDS = 15 * 60;
+const PLAYBACK_RATE = 48000;
+const HIDDEN_RATE = 96000;
 // MD5 is used only for Bilibili's WBI request signature, never for audio keys.
 function md5(text) {
   const bytes = new TextEncoder().encode(text), size = Math.ceil((bytes.length+9)/64)*64;
@@ -63,11 +67,15 @@ function videoIdentity(href) {
 }
 function audioCandidates(payload) {
   if (payload.code !== 0) throw Error(`B 站播放接口错误（code=${payload.code ?? '未知'}）：${payload.message || '未提供原因'}。请确认视频可正常播放；若提示风控，请稍后重试`);
-  const tracks = payload.data?.dash?.audio;
-  if (!Array.isArray(tracks) || !tracks.length) throw Error('未返回独立 DASH 音频；请确认已登录且视频可正常播放');
+  const dash = payload.data?.dash;
+  const tracks = Array.isArray(dash?.audio) ? [...dash.audio].filter(Boolean) : [];
+  tracks.sort((a,b) => Number(b.bandwidth || 0)-Number(a.bandwidth || 0));
+  if (dash?.flac?.audio) tracks.unshift(dash.flac.audio);
+  if (!tracks.length) throw Error('未返回独立 DASH 音频；请确认已登录且视频可正常播放');
   const urls = [];
-  for (const track of [...tracks].sort((a,b) => Number(b.bandwidth || 0)-Number(a.bandwidth || 0))) {
-    for (const value of [track.baseUrl, track.base_url, ...(track.backupUrl || track.backup_url || [])]) {
+  for (const track of tracks) {
+    const backups = track.backupUrl || track.backup_url;
+    for (const value of [track.baseUrl, track.base_url, ...(Array.isArray(backups) ? backups : [])]) {
       if (typeof value !== 'string') continue;
       try {
         const url = new URL(value.startsWith('//') ? `https:${value}` : value);
@@ -105,7 +113,7 @@ function pageSnapshot(root, href) {
 
 // Self-contained worker body, also exported under Node for compatibility tests.
 function decoderWorker() {
-  const RATE = 48000, N = 1024, PAYLOAD = 45056, PILOT_SIZE = 2048;
+  const RATE = 48000, WIDE_RATE = 2 * RATE, N = 1024, PAYLOAD = 45056, PILOT_SIZE = 2048;
   function fft(re, im, inverse = false) {
     const n = re.length;
     for (let i = 1, j = 0; i < n; i++) {
@@ -205,9 +213,10 @@ function decoderWorker() {
   const temporal = Array.from({length:44}, (_,b) => Float64Array.from({length:44}, (_,j) =>
     Math.cos(Math.PI*(b+0.5)*j/44) * (j ? Math.sqrt(2/44) : 1/Math.sqrt(44))));
   function decode(packet, map) {
-    let pilotDot = 0;
-    for (let i = 0; i < PILOT_SIZE; i++) pilotDot += (packet[2*i]+packet[2*i+1])*pilot[i];
-    if (pilotDot >= 0) throw Error('仅支持 CS2 音轨');
+    verifyPilot(packet, pilot);
+    return decodePayload(packet, map);
+  }
+  function decodePayload(packet, map) {
     const output = new Float32Array(RATE * 2);
     for (let c = 0; c < 2; c++) {
       const data = new Float64Array(PAYLOAD);
@@ -248,56 +257,165 @@ function decoderWorker() {
     const t = i/RATE, duration = (PILOT_SIZE-1)/RATE;
     return Math.cos(2*Math.PI*(900*t + 0.5*(8500-900)/duration*t*t)) * (0.5-0.5*Math.cos(2*Math.PI*i/(PILOT_SIZE-1))) * 0.65;
   });
-  const pilotEnergy = pilot.reduce((s,v) => s+v*v,0);
+  const FILTER_RADIUS = 128, HIDDEN_GAIN = 0.35;
+  function i0(value) {
+    const square = (value/2)**2;
+    let sum = 1, term = 1;
+    for (let k = 1; term > Number.EPSILON*sum; k++) {
+      term *= square/(k*k);
+      sum += term;
+    }
+    return sum;
+  }
+  // Match scipy.signal.firwin(257, 22800, fs=96000, window=("kaiser", 8.6)).
+  const lowpass = Float64Array.from({length:2*FILTER_RADIUS+1}, (_, i) => {
+    const offset = i-FILTER_RADIUS, cutoff = 22800/(WIDE_RATE/2);
+    const window = i0(8.6*Math.sqrt(1-(offset/FILTER_RADIUS)**2))/i0(8.6);
+    return window*(offset ? Math.sin(Math.PI*cutoff*offset)/(Math.PI*offset) : cutoff);
+  });
+  const dcGain = lowpass.reduce((sum, value) => sum+value,0);
+  for (let i = 0; i < lowpass.length; i++) lowpass[i] = Math.fround(lowpass[i]/dcGain);
+  const highpass = lowpass.map((value, i) => i%2 ? -value : value);
+
+  function filterAt(samples, center, filter) {
+    let value = 0;
+    const first = Math.max(0, center-FILTER_RADIUS), end = Math.min(samples.length, center+FILTER_RADIUS+1);
+    for (let i = first; i < end; i++) value += samples[i]*filter[i-center+FILTER_RADIUS];
+    return value;
+  }
+  function widePilot(hidden) {
+    const input = new Float64Array(PILOT_SIZE*2);
+    for (let i = 0; i < PILOT_SIZE; i++) input[i*2] = 2*Math.fround(pilot[hidden ? PILOT_SIZE-1-i : i]);
+    return input.map((_, i) => filterAt(input, i, lowpass)*(hidden && i%2 ? -1 : 1));
+  }
+  function verifyPilot(packet, signature) {
+    let dot = 0;
+    for (let i = 0; i < signature.length; i++) dot += (packet[2*i]+packet[2*i+1])*signature[i];
+    if (dot >= 0) throw Error('未找到有效的 CS2 导频');
+  }
+  function downsample(packet, filter, gain) {
+    const output = new Float32Array(RATE*2);
+    const frames = packet.length/2;
+    for (let i = 0; i < RATE; i++) {
+      const center = i*2;
+      const first = Math.max(0, center-FILTER_RADIUS), end = Math.min(frames, center+FILTER_RADIUS+1);
+      let left = 0, right = 0;
+      for (let j = first; j < end; j++) {
+        const coefficient = filter[j-center+FILTER_RADIUS];
+        left += packet[j*2]*coefficient;
+        right += packet[j*2+1]*coefficient;
+      }
+      output[i*2] = left/gain;
+      output[i*2+1] = right/gain;
+    }
+    return output;
+  }
+  const standardWidePilot = widePilot(false), hiddenWidePilot = widePilot(true);
+
   class StreamDecoder {
-    constructor(map) { this.map = map; this.buffer = new Float32Array(0); this.locked = false; this.packets = 0; this.offset = 0; this.starts = []; }
+    constructor(map, rate = RATE, mode = 'standard') {
+      this.map = map; this.rate = rate; this.mode = mode;
+      this.buffer = new Float32Array(0); this.locked = false; this.packets = 0; this.offset = 0; this.starts = [];
+      this.signature = rate === RATE ? pilot : mode === 'hidden' ? hiddenWidePilot : standardWidePilot;
+      this.signatureEnergy = this.signature.reduce((sum, value) => sum+value*value,0);
+      this.filter = rate === RATE ? null : mode === 'hidden' ? highpass : lowpass;
+      this.peaks = new Map();
+    }
     discard(samples) { this.buffer = this.buffer.slice(samples*2); this.offset += samples; }
+    findPilot() {
+      const length = this.buffer.length/2, width = this.signature.length, count = length-width+1;
+      let size = 1; while (size < length+width-1) size *= 2;
+      const r = new Float64Array(size), im = new Float64Array(size);
+      const mono = new Float64Array(length), energy = new Float64Array(length+1);
+      for (let i = 0; i < length; i++) mono[i] = (this.buffer[2*i]+this.buffer[2*i+1])/2;
+      for (let i = 0; i < length; i++) {
+        r[i] = this.filter ? filterAt(mono,i,this.filter) : mono[i];
+        energy[i+1] = energy[i]+r[i]*r[i];
+      }
+      if (!this.peaks.has(size)) {
+        const pr = new Float64Array(size), pi = new Float64Array(size);
+        for (let i = 0; i < width; i++) pr[i] = this.signature[width-1-i];
+        fft(pr,pi); this.peaks.set(size,[pr,pi]);
+      }
+      const [pr,pi] = this.peaks.get(size);
+      fft(r,im);
+      for (let i = 0; i < size; i++) { const v = r[i]*pr[i]-im[i]*pi[i]; im[i] = r[i]*pi[i]+im[i]*pr[i]; r[i] = v; }
+      fft(r,im,true);
+      const lookahead = 128*this.rate/RATE;
+      let first = -1, best = -1, peak = -Infinity;
+      for (let i = 0; i < count; i++) {
+        const score = Math.abs(r[i+width-1])/Math.sqrt(Math.max(energy[i+width]-energy[i],1e-12)*this.signatureEnergy);
+        if (first < 0 && score > 0.72) {
+          first = i;
+          if (first+lookahead > count) { this.discard(first); return false; }
+        }
+        if (first >= 0) {
+          if (i >= first+lookahead) break;
+          if (score > peak) { peak = score; best = i; }
+        }
+      }
+      if (best < 0) { this.discard(count); return false; }
+      // Reject positive pilots at their true peak, including their sidelobes.
+      if (r[best+width-1] >= 0) { this.discard(best+width); return true; }
+      this.discard(best); this.locked = true;
+      return true;
+    }
     feed(input) {
-      if (input.length % 2 || input.length > RATE*8 || !input.every(Number.isFinite)) throw Error('无效 PCM 输入');
+      if (input.length % 2 || input.length > this.rate*8 || !input.every(Number.isFinite)) throw Error('无效 PCM 输入');
       const joined = new Float32Array(this.buffer.length+input.length); joined.set(this.buffer); joined.set(input,this.buffer.length); this.buffer = joined;
       const output = [];
       this.starts = [];
-      while (this.buffer.length >= PILOT_SIZE*2) {
+      while (this.buffer.length >= this.signature.length*2) {
         if (!this.locked) {
-          const length = this.buffer.length/2, count = length-PILOT_SIZE+1;
-          let size = 1; while (size < length+PILOT_SIZE-1) size *= 2;
-          const r = new Float64Array(size), im = new Float64Array(size), pr = new Float64Array(size), pi = new Float64Array(size);
-          const energy = new Float64Array(length+1);
-          for (let i = 0; i < length; i++) { r[i] = (this.buffer[2*i]+this.buffer[2*i+1])/2; energy[i+1] = energy[i]+r[i]*r[i]; }
-          for (let i = 0; i < PILOT_SIZE; i++) pr[i] = pilot[PILOT_SIZE-1-i];
-          fft(r,im); fft(pr,pi);
-          for (let i = 0; i < size; i++) { const v = r[i]*pr[i]-im[i]*pi[i]; im[i] = r[i]*pi[i]+im[i]*pr[i]; r[i] = v; }
-          fft(r,im,true);
-          let first = -1, best = -1, peak = -Infinity;
-          for (let i = 0; i < count; i++) {
-            const score = Math.abs(r[i+PILOT_SIZE-1])/Math.sqrt(Math.max(energy[i+PILOT_SIZE]-energy[i],1e-12)*pilotEnergy);
-            if (first < 0 && score > 0.72) first = i;
-            if (first >= 0) {
-              if (i >= first+128) break;
-              if (score > peak) { peak = score; best = i; }
-            }
-          }
-          if (best < 0) { this.discard(count); break; }
-          // Reject positive pilots at their true peak, including their sidelobes.
-          if (r[best+PILOT_SIZE-1] >= 0) { this.discard(best+PILOT_SIZE); continue; }
-          this.discard(best); this.locked = true;
+          if (!this.findPilot()) break;
+          if (!this.locked) continue;
         }
-        if (this.buffer.length < RATE*2) break;
+        if (this.buffer.length < this.rate*2) break;
+        const packet = this.buffer.subarray(0,this.rate*2);
+        verifyPilot(packet, this.signature);
+        const baseband = this.filter ? downsample(packet,this.filter,this.mode === 'hidden' ? HIDDEN_GAIN : 1) : packet;
         this.starts.push(this.offset);
-        output.push(decode(this.buffer.subarray(0,RATE*2),this.map)); this.packets++;
-        this.discard(RATE); this.locked = false;
+        output.push(decodePayload(baseband,this.map)); this.packets++;
+        this.discard(this.rate); this.locked = false;
       }
       return output;
     }
   }
-  if (typeof module !== 'undefined') { module.exports = {mapping, decode, StreamDecoder, videoIdentity, audioCandidates, md5, wbiQuery, requestFailure, pageSnapshot}; return; }
+  class AutoDecoder {
+    constructor(map, rate) {
+      if (rate !== RATE && rate !== WIDE_RATE) throw Error('不支持的解码采样率');
+      this.rate = rate;
+      this.candidates = rate === WIDE_RATE ? [new StreamDecoder(map,rate,'hidden'), new StreamDecoder(map,rate)] :
+        [new StreamDecoder(map)];
+      this.active = null;
+      this.starts = [];
+    }
+    get mode() { return this.active?.mode; }
+    get packets() { return this.active?.packets ?? 0; }
+    get frontier() { return this.playbackFrame(this.active?.offset ?? 0); }
+    playbackFrame(sample) { return Math.floor(sample*RATE/this.rate); }
+    feed(input) {
+      this.starts = [];
+      for (const candidate of this.candidates) {
+        const output = candidate.feed(input);
+        if (output.length) {
+          this.active = candidate;
+          this.candidates = [candidate];
+          this.starts = candidate.starts.map(start => this.playbackFrame(start));
+          return output;
+        }
+      }
+      return [];
+    }
+  }
+  if (typeof module !== 'undefined') { module.exports = {mapping, decode, StreamDecoder, AutoDecoder, videoIdentity, audioCandidates, md5, wbiQuery, requestFailure, pageSnapshot}; return; }
   let decoder;
   self.onmessage = async ({data}) => {
     try {
-      if (data.key !== undefined) { decoder = new StreamDecoder(await mapping(data.key)); self.postMessage({ready:true}); }
+      if (data.key !== undefined) { decoder = new AutoDecoder(await mapping(data.key),data.rate); self.postMessage({ready:true}); }
       else {
         decoder.feed(new Float32Array(data.pcm)).forEach((pcm,i) => self.postMessage({pcm:pcm.buffer, start:decoder.starts[i]},[pcm.buffer]));
-        self.postMessage({ack:true, packets:decoder.packets, frontier:decoder.offset});
+        self.postMessage({ack:true, mode:decoder.mode, packets:decoder.packets, frontier:decoder.frontier});
       }
     } catch (e) { self.postMessage({error:e.message}); }
   };
@@ -306,17 +424,152 @@ function decoderWorker() {
 if (typeof module !== 'undefined' && module.exports) decoderWorker();
 else (() => {
   let snapshot = pageSnapshot(typeof unsafeWindow === 'undefined' ? window : unsafeWindow, location.href);
-  let popup;
-  function open() {
-    if (popup && !popup.closed) { popup.focus(); return; }
-    popup = window.open('about:blank', '_blank', 'popup,width=640,height=560');
-    if (!popup) { alert('请允许弹出窗口后重试。'); return; }
-    const win = popup, doc = win.document;
-    doc.title = 'Crypt Sound 独立解码';
-    doc.body.innerHTML = `<main><h1>Crypt Sound 独立解码</h1><p>直接解析当前视频分 P 的音频链接，无需录音或共享标签页。</p><label>音轨密钥 <input id="key" type="password" autocomplete="off"></label><p><button id="start">解析音频并解码</button> <button id="stop" disabled>停止</button></p><label>恢复音量 <input id="volume" type="range" min="0" max="1" step="0.01" value="0.35"></label><p id="status" role="status">等待开始。请保持此窗口及原视频页面打开。</p><p>下载并转换音轨后，恢复首包即可在原页面播放，后续边解密边播放。跳到未解密位置会暂停等待。声音自动跟随暂停、跳转和倍速。支持 CS2；错误密钥也会产生声音。</p><p>当前支持普通视频及分 P，单 P 最长 15 分钟、音轨最大 96 MB。长音轨处理需要时间和较多内存。</p></main>`;
-    Object.assign(doc.body.style,{background:'#10231f',color:'#dcf5ed',font:'16px/1.7 system-ui',padding:'24px'});
-    const $ = id => doc.getElementById(id);
+  function setupControls() {
+    function element(tag, attributes = {}, label) {
+      const node = document.createElement(tag);
+      for (const [name,value] of Object.entries(attributes)) node.setAttribute(name,value);
+      if (label !== undefined) node.textContent = label;
+      return node;
+    }
+
+    const host = element('div');
+    const root = host.attachShadow({mode:'closed'});
+    const styles = new CSSStyleSheet();
+    styles.replaceSync(`
+      :host {
+        all: initial;
+        --edge: max(16px, env(safe-area-inset-right));
+        --bottom: max(100px, env(safe-area-inset-bottom));
+        --surface: #102822;
+        --control: #183b31;
+        --line: #487464;
+        --text: #e4f7ef;
+        --muted: #b6d7cc;
+        --accent: #72dfbb;
+        position: fixed;
+        right: var(--edge);
+        bottom: var(--bottom);
+        z-index: 2147483647;
+        display: block;
+        color-scheme: dark;
+        direction: ltr;
+        color: var(--text);
+        font: 14px/1.5 system-ui, sans-serif;
+      }
+      *, *::before, *::after { box-sizing: border-box; }
+      .panel {
+        position: absolute;
+        right: 0;
+        bottom: calc(100% + 8px);
+        width: min(360px, calc(100vw - var(--edge) - 16px));
+        max-height: calc(100vh - var(--bottom) - 64px);
+        max-height: calc(100dvh - var(--bottom) - 64px);
+        overflow: auto;
+        padding: 16px;
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-top: 2px solid var(--accent);
+        border-radius: 12px;
+        box-shadow: 0 10px 32px #0006;
+      }
+      header, .actions { display: flex; align-items: center; gap: 8px; }
+      header { justify-content: space-between; margin-bottom: 12px; }
+      h2 { margin: 0; font-size: 17px; font-weight: 650; }
+      label { display: block; }
+      button, input { font: inherit; }
+      button {
+        min-height: 36px;
+        padding: 6px 12px;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: var(--control);
+        color: var(--text);
+        cursor: pointer;
+      }
+      button:hover:not(:disabled) { border-color: var(--accent); }
+      button:disabled { opacity: .5; cursor: default; }
+      button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+      .launcher { min-height: 40px; color: var(--accent); font-weight: 650; }
+      .collapse { min-width: 36px; padding: 0 6px; font-size: 20px; line-height: 1; }
+      .primary { background: var(--accent); color: var(--surface); font-weight: 650; }
+      .primary:hover:not(:disabled) { background: var(--text); }
+      input[type="password"] {
+        width: 100%;
+        min-height: 40px;
+        margin: 5px 0 10px;
+        padding: 6px 9px;
+        border: 1px solid var(--line);
+        border-radius: 7px;
+        background: var(--control);
+        color: var(--text);
+        font-size: 16px;
+      }
+      .volume { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
+      input[type="range"] { flex: 1; min-width: 0; margin: 0; accent-color: var(--accent); }
+      [role="status"] {
+        margin: 12px 0 0;
+        padding-top: 10px;
+        border-top: 1px solid var(--line);
+        color: var(--muted);
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+      }
+      @media (max-height: 600px) {
+        :host { --bottom: max(16px, env(safe-area-inset-bottom)); }
+      }
+      @media (max-height: 320px) {
+        .panel { padding: 10px 14px; }
+        header { margin-bottom: 5px; }
+        input[type="password"] { min-height: 36px; margin: 3px 0 5px; }
+      }
+    `);
+    root.adoptedStyleSheets = [styles];
+
+    const launcher = element('button', {class:'launcher',type:'button','aria-controls':'panel','aria-expanded':'false'}, '音轨解码');
+    const panel = element('section', {id:'panel',class:'panel',role:'dialog','aria-labelledby':'heading',hidden:''});
+    const header = element('header');
+    const collapse = element('button', {class:'collapse',type:'button','aria-label':'收起面板',title:'收起面板'}, '×');
+    header.append(element('h2', {id:'heading'}, 'Crypt Sound 音轨解码'),collapse);
+
+    const form = element('form');
+    const keyInput = element('input', {id:'key',type:'password',autocomplete:'off',spellcheck:'false'});
+    const actions = element('div', {class:'actions'});
+    const startButton = element('button', {class:'primary',type:'submit'}, '解析音频并解码');
+    const stopButton = element('button', {type:'button',disabled:''}, '停止');
+    actions.append(startButton,stopButton);
+    form.append(element('label', {for:'key'}, '音轨密钥'),keyInput,actions);
+
+    const volumeLabel = element('label', {class:'volume'}, '恢复音量');
+    const volume = element('input', {type:'range',min:'0',max:'1',step:'0.01',value:'0.35'});
+    volumeLabel.append(volume);
+    const status = element('p', {role:'status',tabindex:'-1'}, '等待开始。');
+    panel.append(header,form,volumeLabel,status);
+    root.append(panel,launcher);
+    document.body.append(host);
+
     let session = null;
+    function open() {
+      panel.hidden = false;
+      launcher.setAttribute('aria-expanded','true');
+      (session ? stopButton : keyInput).focus();
+    }
+    function hide() {
+      panel.hidden = true;
+      launcher.setAttribute('aria-expanded','false');
+      keyInput.value = '';
+      launcher.focus();
+    }
+    launcher.onclick = () => panel.hidden ? open() : hide();
+    collapse.onclick = hide;
+    root.addEventListener('keydown', event => {
+      event.stopPropagation();
+      if (event.key === 'Escape' && !event.isComposing && !panel.hidden) {
+        event.preventDefault();
+        hide();
+      }
+    });
+    root.addEventListener('keyup', event => event.stopPropagation());
+
     function stop(message = '已停止') {
       const s = session; session = null;
       if (s) {
@@ -328,7 +581,9 @@ else (() => {
         s.urls.forEach(url => URL.revokeObjectURL(url));
         s.input = s.output = null;
       }
-      $('start').disabled = false; $('stop').disabled = true; $('status').textContent = message;
+      keyInput.disabled = startButton.disabled = false;
+      stopButton.disabled = true;
+      status.textContent = message;
     }
     async function request(s, url, binary = false) {
       // Normal API fetch keeps the page's browser request context and cookie handling.
@@ -365,20 +620,22 @@ else (() => {
         const cancel = () => { finish(Error('已取消')); handle?.abort(); };
         signal.addEventListener('abort',cancel,{once:true});
         try {
-          handle = GM_xmlhttpRequest({method:'GET',url,responseType:binary ? 'arraybuffer' : 'json',timeout:120000,
+          handle = GM_xmlhttpRequest({method:'GET',url,responseType:binary ? 'arraybuffer' : 'json',
+            timeout:binary ? 600000 : 120000,
             // Let the browser attach only cookies belonging to the destination domain.
             // anonymous:true forces fetch mode in Tampermonkey, which changes CDN request behavior.
             anonymous:false, headers:{Referer:location.href},
             onload:r => {
               if (r.status < 200 || r.status >= 300) { finish(requestFailure(url,r.status)); return; }
-              if (binary && (!r.response?.byteLength || r.response.byteLength > MAX_AUDIO_BYTES)) { finish(Error('音轨为空或超过 96 MB')); return; }
+              if (binary && !r.response?.byteLength) { finish(Error('音轨为空')); return; }
+              if (binary && r.response.byteLength > MAX_AUDIO_BYTES) { finish(Error(`音轨超过 ${MAX_AUDIO_MIB} MB`)); return; }
               if (!binary && (!r.response || typeof r.response !== 'object')) { finish(Error('B 站接口返回了无效数据')); return; }
               finish(null,r.response);
             },
             onprogress:r => {
               if (!binary || done) return;
-              if (r.loaded > MAX_AUDIO_BYTES || r.total > MAX_AUDIO_BYTES) { finish(Error('音轨超过 96 MB')); handle?.abort(); return; }
-              if (session === s) $('status').textContent = `正在下载音轨：${(r.loaded/1048576).toFixed(1)} MB`;
+              if (r.loaded > MAX_AUDIO_BYTES || r.total > MAX_AUDIO_BYTES) { finish(Error(`音轨超过 ${MAX_AUDIO_MIB} MB`)); handle?.abort(); return; }
+              if (session === s) status.textContent = `正在下载音轨：${(r.loaded/BYTES_PER_MIB).toFixed(1)} MB`;
             },
             onerror:() => finish(Error('网络请求失败，请检查网络和油猴跨域权限')),
             ontimeout:() => finish(Error('网络请求超时，请重试')),
@@ -401,7 +658,7 @@ else (() => {
         s.buffering = true; v.pause();
         for (const node of s.sources) { try { node.stop(); } catch {} }
         s.sources = []; s.anchor = null;
-        $('status').textContent = '正在等待当前位置解密…';
+        status.textContent = '正在等待当前位置解密…';
         return;
       }
       if (v.readyState < 3 || v.currentTime >= s.output.duration) return;
@@ -414,33 +671,44 @@ else (() => {
         s.scheduled = v.currentTime;
       }
       const end = Math.min(s.frontier, v.currentTime + 2, s.output.duration);
-      const startSample = Math.round(s.scheduled*48000), endSample = Math.floor(end*48000);
+      const startSample = Math.round(s.scheduled*PLAYBACK_RATE), endSample = Math.floor(end*PLAYBACK_RATE);
       if (endSample <= startSample) return;
       // Playing AudioBuffers are immutable: schedule copies of completed PCM only.
-      const buffer = s.ctx.createBuffer(2,endSample-startSample,48000);
+      const buffer = s.ctx.createBuffer(2,endSample-startSample,PLAYBACK_RATE);
       for (let c=0;c<2;c++) buffer.getChannelData(c).set(s.output.getChannelData(c).subarray(startSample,endSample));
       const node = s.ctx.createBufferSource(); node.buffer = buffer;
       node.playbackRate.value = v.playbackRate; node.connect(s.gain);
       node.onended = () => { s.sources = s.sources.filter(source => source !== node); };
-      node.start(s.anchor.time+(startSample/48000-s.anchor.video)/s.anchor.rate,0);
-      s.sources.push(node); s.scheduled = endSample/48000;
+      node.start(s.anchor.time+(startSample/PLAYBACK_RATE-s.anchor.video)/s.anchor.rate,0);
+      s.sources.push(node); s.scheduled = endSample/PLAYBACK_RATE;
     }
     function progress(s) {
       if (s.buffering && (s.done || s.frontier >= s.video.currentTime + 0.5)) {
         s.buffering = false;
-        s.video.play().catch(() => { if (session === s) $('status').textContent = '已缓冲，请在原页面点击播放'; });
+        s.video.play().catch(() => { if (session === s) status.textContent = '已缓冲，请点击视频播放器的播放按钮'; });
       }
       pump(s);
     }
-    $('stop').onclick = () => stop();
-    win.addEventListener('pagehide', () => stop(), {once:true});
-    window.addEventListener('pagehide', () => { stop('源页面已关闭或刷新，请重新打开解码窗口'); }, {once:true});
-    $('volume').oninput = () => { if (session?.gain) session.gain.gain.value = Number($('volume').value); };
-    $('start').onclick = async () => {
-      const key = $('key').value;
-      if (!key || [...key].length > 1024) { $('status').textContent = '请填写 1–1024 字符音轨密钥'; return; }
+    stopButton.onclick = () => { stop(); keyInput.focus(); };
+    window.addEventListener('pagehide', () => {
+      keyInput.value = '';
+      stop('页面已离开，请重新开始解码');
+    });
+    volume.oninput = () => { if (session?.gain) session.gain.gain.value = Number(volume.value); };
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (session) return;
+      let key = keyInput.value;
+      if (!key || [...key].length > 1024) {
+        status.textContent = '请填写 1–1024 字符音轨密钥';
+        keyInput.focus();
+        return;
+      }
+      keyInput.value = '';
       const s = {urls:[], listeners:[], controller:new AbortController(), pos:0, sources:[], frontier:0}; session = s;
-      $('start').disabled = true; $('stop').disabled = false;
+      keyInput.disabled = startButton.disabled = true;
+      stopButton.disabled = false;
+      status.focus();
       try {
         const identity = videoIdentity(location.href);
         s.video = document.querySelector('video');
@@ -449,9 +717,9 @@ else (() => {
         s.muted = s.video.muted; s.video.muted = true;
         const mute = () => { if (session === s && !s.video.muted) s.video.muted = true; };
         s.video.addEventListener('volumechange',mute); s.listeners.push(['volumechange',mute]);
-        s.ctx = new win.AudioContext({sampleRate:48000});
+        s.ctx = new window.AudioContext({sampleRate:PLAYBACK_RATE});
         await s.ctx.resume(); check(s);
-        if (s.ctx.sampleRate !== 48000) throw Error('需要 48 kHz 音频上下文');
+        if (s.ctx.sampleRate !== PLAYBACK_RATE) throw Error('需要 48 kHz 音频上下文');
         s.timer = setInterval(() => {
           if (session !== s) return;
           try {
@@ -466,7 +734,7 @@ else (() => {
             }
           } catch { stop('视频页面已离开，请重新打开解码'); }
         },250);
-        $('status').textContent = '正在解析当前视频及分 P…';
+        status.textContent = '正在解析当前视频及分 P…';
         const query = /^av/i.test(identity.id) ? `aid=${identity.id.slice(2)}` : `bvid=${encodeURIComponent(identity.id)}`;
         const cached = snapshot && snapshot.identity.id === identity.id && snapshot.identity.part === identity.part ? snapshot : null;
         snapshot = null; // Use embedded playback URLs only once, and never reuse expired URLs.
@@ -487,22 +755,16 @@ else (() => {
           const play = await request(s,`https://api.bilibili.com/x/player/wbi/playurl?${signed}`); check(s);
           candidates = audioCandidates(play);
         }
-        let audio, lastError;
-        for (const url of candidates) {
-          try {
-            const bytes = await request(s,url,true); check(s);
-            $('status').textContent = '正在将音轨转换为 PCM…';
-            audio = await s.ctx.decodeAudioData(bytes); check(s);
-            break;
-          } catch (e) { check(s); lastError = e; }
-        }
-        if (!audio) throw lastError || Error('所有音频地址均不可用，请重试以刷新链接');
-        if (audio.duration > MAX_AUDIO_SECONDS+2) throw Error('音轨超过 15 分钟限制');
-        s.input = audio;
-        s.output = s.ctx.createBuffer(2,audio.length,48000);
-        s.gain = s.ctx.createGain(); s.gain.gain.value = Number($('volume').value); s.gain.connect(s.ctx.destination);
+        // decodeAudioData resamples to its context rate. Keep the 96 kHz decode
+        // separate from the 48 kHz output context so playback hardware cannot
+        // strip the hidden carrier before synchronization.
+        let pcmContext = s.ctx;
+        try {
+          if (window.OfflineAudioContext) pcmContext = new window.OfflineAudioContext(2,1,HIDDEN_RATE);
+        } catch {}
+        s.gain = s.ctx.createGain(); s.gain.gain.value = Number(volume.value); s.gain.connect(s.ctx.destination);
         const workerUrl = URL.createObjectURL(new Blob([`(${decoderWorker.toString()})()`],{type:'text/javascript'}));
-        s.urls.push(workerUrl); s.worker = new Worker(workerUrl);
+        s.urls.push(workerUrl);
         for (const event of ['play','playing','pause','seeking','seeked','ratechange','waiting','ended']) {
           const listener = () => {
             if (event === 'waiting') s.waiting = true;
@@ -512,49 +774,79 @@ else (() => {
           };
           s.video.addEventListener(event,listener); s.listeners.push([event,listener]);
         }
-        const feed = () => {
-          check(s);
-          if (s.pos >= s.input.length) {
-            if (!s.packets) throw Error('未找到 CS2 同步信号，请确认视频包含编码音轨');
-            s.input = null; audio = null; s.worker.terminate();
-            s.done = true; s.frontier = s.output.duration;
-            $('status').textContent = `已恢复 ${s.packets} 秒。暂停、跳转、倍速将自动同步。`;
-            progress(s); return;
+        let candidateIndex = 0, lastError, missingPilot = false;
+        const startNextTrack = async () => {
+          let audio;
+          while (candidateIndex < candidates.length) {
+            try {
+              const bytes = await request(s,candidates[candidateIndex++],true); check(s);
+              status.textContent = '正在将音轨转换为 PCM…';
+              const decoded = await pcmContext.decodeAudioData(bytes); check(s);
+              if (decoded.duration > MAX_AUDIO_SECONDS+2) throw Error('音轨超过 15 分钟限制');
+              audio = decoded;
+              break;
+            } catch (e) { check(s); lastError = e; }
           }
-          const count = Math.min(48000,s.input.length-s.pos), pcm = new Float32Array(count*2);
-          const left = s.input.getChannelData(0), right = s.input.getChannelData(Math.min(1,s.input.numberOfChannels-1));
-          for (let i=0;i<count;i++) { pcm[i*2]=left[s.pos+i]; pcm[i*2+1]=right[s.pos+i]; }
-          s.pos += count; s.worker.postMessage({pcm:pcm.buffer},[pcm.buffer]);
-        };
-        s.worker.onerror = () => { if (session === s) stop('解码 Worker 无法运行，可能被页面安全策略阻止'); };
-        s.worker.onmessage = ({data}) => {
-          if (session !== s) return;
-          try {
-            if (data.error) throw Error(data.error);
-            if (data.ready) feed();
-            else if (data.pcm) {
-              const pcm = new Float32Array(data.pcm);
-              for (let c=0;c<2;c++) {
-                const out = s.output.getChannelData(c);
-                for (let i=0;i<pcm.length/2 && data.start+i<out.length;i++) out[data.start+i]=Math.max(-0.95,Math.min(0.95,pcm[2*i+c]));
+          if (!audio) {
+            if (missingPilot) throw Error('未找到 CS2 同步信号。隐藏模式需要平台音轨保留 96 kHz 超声频带');
+            throw lastError || Error('所有音频地址均不可用，请重试以刷新链接');
+          }
+          const rate = audio.sampleRate;
+          s.input = audio; s.pos = 0;
+          s.output = s.ctx.createBuffer(2,Math.ceil(audio.length*PLAYBACK_RATE/rate),PLAYBACK_RATE);
+          const worker = s.worker = new Worker(workerUrl);
+          const feed = () => {
+            check(s);
+            if (s.pos >= s.input.length) {
+              s.input = null; worker.terminate();
+              if (!s.packets) {
+                missingPilot = true; s.output = s.worker = null;
+                startNextTrack().catch(error => { if (session === s) stop(error.message); });
+                return;
               }
-            } else if (data.ack) {
-              s.packets = data.packets;
-              s.frontier = data.frontier/48000;
-              s.ready = s.packets > 0;
-              $('status').textContent = `正在解码：${Math.round(s.pos/s.input.length*100)}% · 已恢复 ${s.packets} 秒${s.ready ? '，可在原页面播放' : '，正在寻找 CS2 同步信号'}`;
-              progress(s);
-              feed();
+              s.done = true; s.frontier = s.output.duration;
+              status.textContent = `${s.carrier} · 已恢复 ${s.packets} 秒。暂停、跳转、倍速将自动同步。`;
+              progress(s); return;
             }
-          } catch (e) { if (session === s) stop(e.message); }
+            const count = Math.min(rate,s.input.length-s.pos), pcm = new Float32Array(count*2);
+            const left = s.input.getChannelData(0), right = s.input.getChannelData(Math.min(1,s.input.numberOfChannels-1));
+            for (let i=0;i<count;i++) { pcm[i*2]=left[s.pos+i]; pcm[i*2+1]=right[s.pos+i]; }
+            s.pos += count; worker.postMessage({pcm:pcm.buffer},[pcm.buffer]);
+          };
+          worker.onerror = () => { if (session === s && s.worker === worker) stop('解码 Worker 无法运行，可能被页面安全策略阻止'); };
+          worker.onmessage = ({data}) => {
+            if (session !== s || s.worker !== worker) return;
+            try {
+              if (data.error) throw Error(data.error);
+              if (data.ready) feed();
+              else if (data.pcm) {
+                const pcm = new Float32Array(data.pcm);
+                for (let c=0;c<2;c++) {
+                  const out = s.output.getChannelData(c);
+                  for (let i=0;i<pcm.length/2 && data.start+i<out.length;i++) out[data.start+i]=Math.max(-0.95,Math.min(0.95,pcm[2*i+c]));
+                }
+              } else if (data.ack) {
+                s.packets = data.packets;
+                s.frontier = data.frontier/PLAYBACK_RATE;
+                s.ready = s.packets > 0;
+                if (s.ready) {
+                  key = null;
+                  s.carrier = data.mode === 'hidden' ? '隐藏 CS2 · 96 kHz' : '普通 CS2';
+                }
+                status.textContent = s.ready ?
+                  `${s.carrier} · 已恢复 ${s.packets} 秒，可播放视频` : '正在寻找 CS2 同步信号…';
+                progress(s);
+                feed();
+              }
+            } catch (e) { if (session === s) stop(e.message); }
+          };
+          worker.postMessage({key,rate});
+          status.textContent = '正在计算密钥…';
         };
-        s.worker.postMessage({key}); $('key').value = '';
-        $('status').textContent = '正在计算密钥…';
+        await startNextTrack();
       } catch (e) { if (session === s) stop(e.message); }
     };
+    return open;
   }
-  GM_registerMenuCommand('打开 Crypt Sound 独立解码', open);
-  const button = document.createElement('button'); button.textContent = '音轨解码'; button.title = '解析 B 站音频链接并在浏览器内解码';
-  Object.assign(button.style,{position:'fixed',right:'20px',bottom:'100px',zIndex:'2147483647',padding:'10px 16px',background:'#14352e',color:'#a0f0d8',border:'1px solid #68bca6',borderRadius:'8px',cursor:'pointer'});
-  button.addEventListener('click',open); document.body.appendChild(button);
+  GM_registerMenuCommand('打开 Crypt Sound 独立解码', setupControls());
 })();

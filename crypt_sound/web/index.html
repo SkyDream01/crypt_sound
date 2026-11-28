@@ -32,7 +32,7 @@
         linear-gradient(180deg, #0b1219 0%, #0c151d 65%, #101922 100%);
       font: 15px/1.65 var(--sans);
     }
-    button, input { font: inherit; }
+    button, input, select { font: inherit; }
     .shell { width: min(1080px, calc(100% - 40px)); margin: 0 auto; }
     .masthead {
       display: flex; align-items: center; justify-content: space-between;
@@ -81,12 +81,12 @@
     .token-copy strong { display: block; font-size: 13px; font-weight: 600; }
     .token-copy small { color: var(--dim); font-size: 11px; }
     .token-control { position: relative; }
-    .token-control input, .key-control input {
+    .token-control input, .key-control input, .file-option {
       width: 100%; min-height: 43px; padding: 10px 13px; color: var(--ink);
       border: 1px solid #344a56; border-radius: 7px; outline: none; background: #0d171f;
     }
     input::placeholder { color: #667c88; }
-    input:focus-visible, button:focus-visible, a:focus-visible, summary:focus-visible, .dropzone:focus-within {
+    input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible, summary:focus-visible, .dropzone:focus-within {
       outline: 2px solid var(--mint); outline-offset: 3px;
     }
     .workflow-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
@@ -121,6 +121,10 @@
     .key-control input { padding-right: 92px; }
     .key-control::after { content: "此页临时使用"; position: absolute; top: 50%; right: 12px; transform: translateY(-50%); color: var(--dim); font-size: 9px; pointer-events: none; }
     .key-note { display: block; margin-top: 6px; color: var(--dim); font-size: 10px; }
+    input.file-option::file-selector-button {
+      margin-right: 9px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 4px;
+      color: var(--mint); background: var(--panel-raised); font: inherit; cursor: pointer;
+    }
     .submit-row { display: flex; align-items: center; gap: 12px; margin-top: 17px; }
     .submit-button {
       min-height: 43px; padding: 9px 16px; border: 0; border-radius: 7px;
@@ -212,11 +216,11 @@
           <h1 id="page-title">让音轨换一种方式，<br><em>再在本机还原。</em></h1>
           <p>选取音频或视频，输入自己的音轨密钥。文件在这台电脑上处理，完成后可直接下载结果。</p>
         </div>
-        <div class="signal-panel" aria-label="双声道 48 千赫信号示意">
+        <div class="signal-panel" aria-label="双声道载波信号示意">
           <div class="signal-bars" aria-hidden="true">
             <i style="height:18%"></i><i style="height:35%"></i><i style="height:25%"></i><i style="height:64%"></i><i style="height:42%"></i><i style="height:88%"></i><i style="height:53%"></i><i style="height:72%"></i><i style="height:28%"></i><i style="height:50%"></i><i style="height:35%"></i><i style="height:20%"></i><i style="height:63%"></i><i style="height:43%"></i><i style="height:25%"></i><i style="height:48%"></i><i style="height:31%"></i><i style="height:17%"></i>
           </div>
-          <div class="signal-caption"><span>STEREO</span><span>48 kHz</span></div>
+          <div class="signal-caption"><span>STEREO</span><span>48 / 96 kHz</span></div>
         </div>
       </section>
 
@@ -231,15 +235,28 @@
             <div><p class="card-kicker">CS2 / ENCODE</p><h2>文件加密</h2></div>
             <span class="tag">音轨扰乱</span>
           </div>
-          <p class="card-intro">加密前统一为 48 kHz / 24 位双声道 PCM。音频文件输出 24 位 WAV，MP4/MKV 保留画面并替换为 AAC 音轨。</p>
-          <label class="field-label" for="encrypt-file">来源文件</label>
+          <p class="card-intro">输入音频由本机统一转为 48 kHz／24 位。提供视频时输出带画面的视频，否则输出 WAV。</p>
+          <label class="field-label" for="encrypt-file">待加密音频</label>
           <label class="dropzone" for="encrypt-file" id="encrypt-drop">
-            <input class="file-input" id="encrypt-file" type="file" accept="audio/*,video/*,.mkv,.mp4,.wav" required>
+            <input class="file-input" id="encrypt-file" type="file" accept="audio/*,.wav,.flac,.m4a,.aiff,.opus" aria-describedby="encrypt-video-note">
             <span class="drop-icon" aria-hidden="true">↑</span>
             <span class="drop-title" id="encrypt-file-label">拖入文件，或点击选择</span>
-            <span class="drop-hint">音频与视频 · 最大 2 GB</span>
+            <span class="drop-hint">上传的素材合计最多 2 GB</span>
             <span class="selected-file" id="encrypt-file-meta">尚未选择文件</span>
           </label>
+          <label class="field-label" for="encrypt-video">视频（可选）</label>
+          <input class="file-option" id="encrypt-video" type="file" accept="video/*,.mkv,.mp4,.mov,.webm" aria-describedby="encrypt-video-note">
+          <small class="key-note" id="encrypt-video-note">同时提供视频和待加密音频时，视频提供画面。只选视频时，使用视频的第一条音轨。</small>
+          <label class="field-label" for="encrypt-mode">加密模式</label>
+          <select class="file-option" id="encrypt-mode">
+            <option value="standard">普通 · 48 kHz</option>
+            <option value="hidden">隐藏 · 96 kHz</option>
+          </select>
+          <div id="encrypt-cover-fields" hidden>
+            <label class="field-label" for="encrypt-cover">伪装音频</label>
+            <input class="file-option" id="encrypt-cover" type="file" accept="audio/*,.flac,.wav" aria-describedby="encrypt-cover-note" required disabled>
+            <small class="key-note" id="encrypt-cover-note">请保留生成的 96 kHz 无损音轨，降采样或有损转码可能移除隐藏内容。</small>
+          </div>
           <label class="field-label" for="encrypt-key">音轨密钥</label>
           <div class="key-control"><input id="encrypt-key" type="password" maxlength="1024" autocomplete="new-password" required placeholder="设置用于恢复的密钥"></div>
           <small class="key-note">解密时输入相同密钥。密钥不会写入输出文件。</small>
@@ -256,7 +273,7 @@
             <div><p class="card-kicker">CS2 / DECODE</p><h2>文件解密</h2></div>
             <span class="tag">恢复 WAV</span>
           </div>
-          <p class="card-intro">扫描文件中的 CS2 同步信号，恢复出立体声音频 WAV。视频画面不会复制到结果中。</p>
+          <p class="card-intro">根据采样率和同步导频自动识别普通或隐藏 CS2，恢复为 48 kHz 立体声 WAV。</p>
           <label class="field-label" for="decrypt-file">扰乱后的文件</label>
           <label class="dropzone" for="decrypt-file" id="decrypt-drop">
             <input class="file-input" id="decrypt-file" type="file" accept="audio/*,video/*,.mkv,.mp4,.wav" required>
@@ -295,7 +312,7 @@
             <input id="key" type="password" autocomplete="new-password" placeholder="输入加密时使用的密钥">
             <div class="live-actions"><button id="start" type="button">选择标签页并解码</button><button id="stop" type="button" disabled>停止</button></div>
             <p id="status" role="status" aria-live="polite">等待启动</p>
-            <p class="live-note">实时恢复约有 1–2 秒启动延迟，画面不会自动延后。停止共享或关闭本页会结束解码。</p>
+            <p class="live-note">实时捕获支持普通 48 kHz 模式，约有 1–2 秒启动延迟。隐藏模式请使用文件解密。</p>
           </div>
         </div>
       </details>
