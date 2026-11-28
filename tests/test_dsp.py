@@ -37,6 +37,13 @@ def test_pcm_roundtrip_and_wrong_key(codec):
     assert np.max(abs(packet)) < 1
 
 
+def test_encode_quantizes_input_to_24_bit_pcm(codec):
+    silence = np.zeros((RATE, 2), dtype=np.float32)
+    one_step = np.broadcast_to(np.array([2.0**-23, -2.0**-23], dtype=np.float32), silence.shape)
+    np.testing.assert_array_equal(codec.encode(one_step * 0.25), codec.encode(silence))
+    np.testing.assert_array_equal(codec.encode(one_step * 0.75), codec.encode(one_step))
+
+
 def test_cs2_frequency_mapping_stays_compatible(codec):
     assert codec.indices[::WIDTH].tolist() == [519, 199, 399, 279, 559, 79, 359, 599,
                                               239, 439, 159, 639, 319, 119, 479, 39]

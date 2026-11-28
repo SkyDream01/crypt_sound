@@ -12,6 +12,7 @@ from scipy.signal import chirp, fftconvolve, resample
 
 RATE = 48000
 CHANNELS = 2
+PCM24_SCALE = 1 << 23
 BLOCK = 1024
 PAYLOAD = 44 * BLOCK
 PILOT_SIZE = 2048
@@ -27,6 +28,13 @@ BAND_SALT = bytes.fromhex("63727970742d736f756e642d435331")
 _t = np.arange(PILOT_SIZE) / RATE
 PILOT = (chirp(_t, f0=900, f1=8500, t1=_t[-1], method="linear")
          * np.hanning(PILOT_SIZE) * 0.65).astype(np.float32)
+
+
+def pcm24_samples(audio):
+    """Quantize normalized audio to signed 24-bit sample values."""
+    audio = np.asarray(audio, dtype=np.float64)
+    clipped = np.clip(audio, -1.0, (PCM24_SCALE - 1) / PCM24_SCALE)
+    return np.rint(clipped * PCM24_SCALE).astype(np.int32)
 
 
 class Scrambler:
@@ -72,6 +80,7 @@ class Scrambler:
             raise ValueError("CS2 requires 48000 stereo samples per packet")
         if not np.isfinite(audio).all():
             raise ValueError("Non-finite PCM")
+        audio = pcm24_samples(audio).astype(np.float32) / PCM24_SCALE
         packet = np.zeros((RATE, CHANNELS), np.float32)
         packet[:PILOT_SIZE] = -PILOT[:, None]
         packet[START:START+PAYLOAD] = self.transform(resample(audio, PAYLOAD)) * GAIN

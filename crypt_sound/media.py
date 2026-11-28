@@ -6,13 +6,13 @@ import tempfile
 import os
 from pathlib import Path
 import numpy as np
-from .dsp import RATE, CHANNELS
+from .dsp import RATE, CHANNELS, pcm24_samples
 
 
 def pcm_chunks(path):
     with tempfile.TemporaryFile() as err:
         proc = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0",
-                                 "-f", "f32le", "-ar", str(RATE), "-ac", "2", "-"],
+                                 "-f", "f32le", "-ar", str(RATE), "-ac", str(CHANNELS), "-"],
                                 stdout=subprocess.PIPE, stderr=err)
         try:
             while True:
@@ -30,14 +30,19 @@ def pcm_chunks(path):
             proc.wait()
 
 
-def write_pcm(path, chunks):
+def write_pcm(path, chunks, *, pcm24=False):
     import wave
     with wave.open(str(path), "wb") as out:
         out.setnchannels(CHANNELS)
-        out.setsampwidth(2)
+        out.setsampwidth(3 if pcm24 else 2)
         out.setframerate(RATE)
         for chunk in chunks:
-            out.writeframes((np.clip(chunk, -1, 1) * 32767).astype("<i2").tobytes())
+            if pcm24:
+                samples = pcm24_samples(chunk).astype("<i4", copy=False)
+                frames = samples.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
+            else:
+                frames = (np.clip(chunk, -1, 1) * 32767).astype("<i2").tobytes()
+            out.writeframes(frames)
 
 
 def _encode_file(source, target, codec):
@@ -52,11 +57,11 @@ def _encode_file(source, target, codec):
                 block = np.pad(block, ((0, RATE-len(block)), (0, 0)))
             yield codec.encode(block)
     if target.suffix.lower() == ".wav":
-        write_pcm(target, packets())
+        write_pcm(target, packets(), pcm24=True)
         return
     with tempfile.TemporaryDirectory(prefix="crypt-sound-") as directory:
         wav = Path(directory) / "carrier.wav"
-        write_pcm(wav, packets())
+        write_pcm(wav, packets(), pcm24=True)
         # Map exactly one replacement audio track. Never retain source audio tracks.
         subprocess.run(["ffmpeg", "-v", "error", "-n", "-i", str(source), "-i", str(wav),
                         "-map", "0:v:0", "-map", "1:a:0", "-map_metadata", "-1",
