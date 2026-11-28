@@ -6,23 +6,7 @@ from crypt_sound.dsp import (
     RATE, HIDDEN_RATE, COVER_GAIN, BLOCK, PAYLOAD, START, WIDTH,
     HiddenScrambler, Scrambler, StreamDecoder,
 )
-
-
-def music(seconds=4):
-    t = np.arange(RATE * seconds) / RATE
-    # Deterministic synthesized musical passage: chords, harmonics and percussion.
-    rng = np.random.default_rng(40)
-    left = sum(0.06 / h * np.sin(2*np.pi*f*h*t + 0.1*h)
-               for f in (220, 277.18, 329.63) for h in range(1, 9))
-    envelope = .4 + .6 * np.sin(np.pi*t)**2
-    percussion = rng.normal(0, .018, len(t)) * np.exp(-18*(t % .5))
-    left = left * envelope + percussion
-    right = .8 * left + .04*np.sin(2*np.pi*440*t)
-    return np.column_stack((left, right)).astype(np.float32)
-
-
-def snr(reference, actual):
-    return float(10*np.log10(np.sum(reference**2) / max(1e-20, np.sum((reference-actual)**2))))
+from scripts._audio_samples import music, snr
 
 
 @pytest.fixture(scope="module")

@@ -11,9 +11,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from crypt_sound.dsp import RATE, Scrambler, StreamDecoder
-from crypt_sound.media import write_pcm, pcm_chunks
-sys.path.insert(0, str(ROOT / 'tests'))
-from test_dsp import music, snr
+from crypt_sound.media import pcm_chunks, write_pcm
+from scripts._audio_samples import music, snr
 
 
 def main():

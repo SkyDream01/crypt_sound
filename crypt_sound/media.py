@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # This file is part of Crypt Sound. See LICENSE for terms; provided without warranty.
 """FFmpeg pipe I/O; memory use is independent of input duration."""
+import os
 import subprocess
 import tempfile
-import os
-from contextlib import closing
+import wave
+from contextlib import closing, suppress
 from pathlib import Path
 import numpy as np
 from .dsp import RATE, HIDDEN_RATE, CHANNELS, PCM24_SCALE, HiddenScrambler, StreamDecoder, pcm24_samples
@@ -23,7 +24,7 @@ COVER_FILTER = f"{COVER_NORMALIZE},apad=pad_dur=0.005,aresample={HIDDEN_RATE}:fi
 def pcm_chunks(path, rate=RATE, *, audio_filter=None):
     filter_args = ["-af", audio_filter] if audio_filter else []
     with tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0",
+        proc = subprocess.Popen(["ffmpeg", "-v", "error", "-nostdin", "-i", str(path), "-map", "0:a:0",
                                  *filter_args, "-f", "f32le", "-ar", str(rate), "-ac", str(CHANNELS), "-"],
                                 stdout=subprocess.PIPE, stderr=err)
         try:
@@ -42,16 +43,19 @@ def pcm_chunks(path, rate=RATE, *, audio_filter=None):
             proc.wait()
 
 
+def _pcm24_frames(chunk):
+    samples = pcm24_samples(chunk).astype("<i4", copy=False)
+    return samples.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
+
+
 def write_pcm(path, chunks, *, pcm24=False, rate=RATE):
-    import wave
     with wave.open(str(path), "wb") as out:
         out.setnchannels(CHANNELS)
         out.setsampwidth(3 if pcm24 else 2)
         out.setframerate(rate)
         for chunk in chunks:
             if pcm24:
-                samples = pcm24_samples(chunk).astype("<i4", copy=False)
-                frames = samples.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
+                frames = _pcm24_frames(chunk)
             else:
                 frames = (np.clip(chunk, -1, 1) * 32767).astype("<i2").tobytes()
             out.writeframes(frames)
@@ -75,6 +79,45 @@ def _encode_packets(source, codec, cover):
                 yield codec.encode(_pad_block(block, RATE), cover_block)
 
 
+def _mux_video(picture, target, packets, rate):
+    if rate == RATE:
+        audio_args = ["-c:a", "aac", "-b:a", "256k"]
+    elif target.suffix.lower() == ".mp4":
+        audio_args = ["-c:a", "alac"]
+    else:
+        audio_args = ["-c:a", "copy"]
+    command = [
+        "ffmpeg", "-v", "error", "-nostdin", "-n", "-i", str(picture),
+        "-f", "s24le", "-ar", str(rate), "-ac", str(CHANNELS), "-i", "pipe:0",
+        "-map", "0:V:0", "-map", "1:a:0", "-map_metadata", "-1",
+        "-c:v", "copy", *audio_args, str(target),
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as proc:
+        try:
+            pipe_error = None
+            for packet in packets:
+                frames = _pcm24_frames(packet)
+                try:
+                    proc.stdin.write(frames)
+                except OSError as exc:
+                    # Windows can report EINVAL when FFmpeg closes its input early.
+                    pipe_error = exc
+                    break
+            try:
+                proc.stdin.close()
+            except OSError as exc:
+                pipe_error = pipe_error or exc
+            if returncode := proc.wait():
+                raise subprocess.CalledProcessError(returncode, command) from pipe_error
+            if pipe_error is not None:
+                raise pipe_error
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            with suppress(OSError):
+                proc.stdin.close()
+
+
 def _encode_file(source, target, codec, cover, video):
     suffix = target.suffix.lower()
     if suffix not in (".wav", ".mp4", ".mkv"):
@@ -86,21 +129,9 @@ def _encode_file(source, target, codec, cover, video):
     with closing(_encode_packets(source, codec, cover)) as packets:
         if suffix == ".wav":
             write_pcm(target, packets, pcm24=True, rate=codec.rate)
-            return
-        with tempfile.TemporaryDirectory(prefix="crypt-sound-") as directory:
-            wav = Path(directory) / "carrier.wav"
-            write_pcm(wav, packets, pcm24=True, rate=codec.rate)
-            if cover is None:
-                audio_args = ["-c:a", "aac", "-b:a", "256k"]
-            elif suffix == ".mp4":
-                audio_args = ["-c:a", "alac"]
-            else:
-                audio_args = ["-c:a", "copy"]
-            # Map exactly one replacement audio track. Never retain source audio tracks.
+        else:
             picture = source if video is None else video
-            subprocess.run(["ffmpeg", "-v", "error", "-n", "-i", str(picture), "-i", str(wav),
-                            "-map", "0:V:0", "-map", "1:a:0", "-map_metadata", "-1",
-                            "-c:v", "copy", *audio_args, str(target)], check=True)
+            _mux_video(picture, target, packets, codec.rate)
 
 
 def _source_rate(source):

@@ -7,14 +7,16 @@ import json
 import secrets
 import shutil
 import subprocess
-import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, asynccontextmanager, suppress
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
+from tempfile import mkdtemp
 import numpy as np
 from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
-from starlette.background import BackgroundTask
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import ClientDisconnect
 from .dsp import Scrambler, StreamDecoder
 from .media import decode_file, encode_file
 
@@ -24,11 +26,69 @@ RESULT_TTL_SECONDS = 15 * 60
 VIDEO_OUTPUTS = {".mp4", ".mkv"}
 
 
+@dataclass(frozen=True)
+class _Download:
+    path: Path
+    filename: str
+    expiry: asyncio.TimerHandle
+
+
+async def _wait_for_disconnect(receive):
+    while (await receive())["type"] != "http.disconnect":
+        pass
+
+
+class _DownloadResponse(FileResponse):
+    async def __call__(self, scope, receive, send):
+        disconnect = asyncio.create_task(_wait_for_disconnect(receive))
+
+        async def send_to_client(message):
+            if disconnect.done():
+                raise ClientDisconnect()
+            try:
+                await send(message)
+            except OSError as exc:
+                raise ClientDisconnect() from exc
+
+        try:
+            await super().__call__(scope, receive, send_to_client)
+        except ClientDisconnect:
+            pass
+        finally:
+            disconnect.cancel()
+            shutil.rmtree(Path(self.path).parent, ignore_errors=True)
+            with suppress(asyncio.CancelledError):
+                await disconnect
+
+
 def _safe_filename(filename):
     name = "".join(c for c in filename.replace("\\", "/").rsplit("/", 1)[-1] if c.isprintable()).strip()
     if not name or name in {".", ".."} or len(name) > 255:
         raise HTTPException(status_code=400, detail="文件名无效")
     return name
+
+
+def _audio_key(encoded_key):
+    message = "密钥不能为空，且不能超过 1024 字符"
+    if not encoded_key or len(encoded_key) > 6000:
+        raise HTTPException(status_code=422, detail=message)
+    try:
+        key = base64.b64decode(encoded_key, validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError):
+        raise HTTPException(status_code=422, detail="音轨密钥编码无效")
+    if not key or len(key) > 1024:
+        raise HTTPException(status_code=422, detail=message)
+    return key
+
+
+def _result_name(mode, source_name, picture_name):
+    if mode == "decode":
+        return f"{Path(source_name).stem or 'audio'}-decrypted.wav"
+    suffix = ".wav"
+    if picture_name:
+        picture_suffix = Path(picture_name).suffix.lower()
+        suffix = picture_suffix if picture_suffix in VIDEO_OUTPUTS else ".mkv"
+    return f"{Path(picture_name or source_name).stem or 'audio'}-encrypted{suffix}"
 
 
 async def _receive_uploads(request, parts):
@@ -54,13 +114,55 @@ async def _receive_uploads(request, parts):
     return received
 
 
+def _process_upload(mode, key, source, result, cover, video):
+    codec = Scrambler(key)
+    if mode == "encode":
+        encode_file(source, result, codec, cover=cover, video=video)
+        carrier_mode = "hidden" if cover is not None else "standard"
+    else:
+        carrier_mode = decode_file(source, result, StreamDecoder(codec)).mode
+    shutil.rmtree(source.parent)
+    return carrier_mode
+
+
+def _discard_abandoned_upload(directory, task):
+    if not task.cancelled():
+        task.exception()
+    shutil.rmtree(directory, ignore_errors=True)
+
+
+async def _wait_for_processing(request, work):
+    disconnect = asyncio.create_task(_wait_for_disconnect(request.receive))
+    try:
+        await asyncio.wait((work, disconnect), return_when=asyncio.FIRST_COMPLETED)
+        if disconnect.done():
+            disconnect.result()
+            raise ClientDisconnect()
+        return work.result()
+    finally:
+        disconnect.cancel()
+
+
 def create_app(token: str, port: int = 8765):
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
     origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
     active = set()
-    downloads = {}
-    expiry_tasks = set()
+    downloads: dict[str, _Download] = {}
+    processing_tasks: set[asyncio.Task] = set()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        try:
+            yield
+        finally:
+            if processing_tasks:
+                await asyncio.gather(*(asyncio.shield(task) for task in processing_tasks), return_exceptions=True)
+            for result in downloads.values():
+                result.expiry.cancel()
+                shutil.rmtree(result.path.parent, ignore_errors=True)
+            downloads.clear()
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
 
     @app.get("/")
     async def index():
@@ -80,10 +182,10 @@ def create_app(token: str, port: int = 8765):
         if not secrets.compare_digest(supplied_token, token):
             raise HTTPException(status_code=403, detail="本地访问令牌错误")
 
-    async def expire_download(job_id: str, directory: str):
-        await asyncio.sleep(RESULT_TTL_SECONDS)
-        if downloads.pop(job_id, None) is not None:
-            shutil.rmtree(directory, ignore_errors=True)
+    def expire_download(job_id: str):
+        result = downloads.pop(job_id, None)
+        if result is not None:
+            shutil.rmtree(result.path.parent, ignore_errors=True)
 
     @app.post("/api/process")
     async def process_file(
@@ -109,14 +211,7 @@ def create_app(token: str, port: int = 8765):
                 or separate_video and source_bytes is None
                 or cover_bytes is not None and (not separate_video or cover_bytes <= 0)):
             raise HTTPException(status_code=422, detail="独立素材的文件长度无效")
-        if not x_audio_key_b64 or len(x_audio_key_b64) > 6000:
-            raise HTTPException(status_code=422, detail="密钥不能为空，且不能超过 1024 字符")
-        try:
-            audio_key = base64.b64decode(x_audio_key_b64, validate=True).decode("utf-8")
-        except (binascii.Error, UnicodeDecodeError):
-            raise HTTPException(status_code=422, detail="音轨密钥编码无效")
-        if not audio_key or len(audio_key) > 1024:
-            raise HTTPException(status_code=422, detail="密钥不能为空，且不能超过 1024 字符")
+        audio_key = _audio_key(x_audio_key_b64)
         try:
             content_length = int(request.headers.get("content-length", "0"))
         except ValueError:
@@ -135,57 +230,48 @@ def create_app(token: str, port: int = 8765):
             picture_name = _safe_filename(video_filename)
         elif source_kind == "video" or (source_kind is None and source_suffix in VIDEO_OUTPUTS):
             picture_name = safe_name
-        if mode == "encode":
-            result_suffix = ".wav"
-            if picture_name:
-                picture_suffix = Path(picture_name).suffix.lower()
-                result_suffix = picture_suffix if picture_suffix in VIDEO_OUTPUTS else ".mkv"
-            stem = Path(picture_name or safe_name).stem or "audio"
-            result_name = f"{stem}-encrypted{result_suffix}"
-        else:
-            result_suffix = ".wav"
-            result_name = f"{Path(safe_name).stem or 'audio'}-decrypted.wav"
+        result_name = _result_name(mode, safe_name, picture_name)
+        result_suffix = Path(result_name).suffix
 
-        directory = tempfile.mkdtemp(prefix="crypt-sound-web-")
-        source_path = Path(directory) / f"source{source_suffix}"
-        cover_path = None
-        video_path = None
-        parts = [(source_path, source_bytes)]
-        # A legacy two-file upload ends in the cover. When video is separate,
-        # the body is source, optional cover, then video.
-        if cover_bytes is not None or (source_bytes is not None and not separate_video):
-            cover_path = Path(directory) / "cover"
-            parts.append((cover_path, cover_bytes))
-        if separate_video:
-            video_path = Path(directory) / f"video{Path(picture_name).suffix.lower()}"
-            parts.append((video_path, None))
-        result_path = Path(directory) / f"result{result_suffix}"
-        keep_result = False
+        directory = Path(mkdtemp(prefix="crypt-sound-web-"))
+        work = None
         try:
+            uploads = directory / "uploads"
+            uploads.mkdir()
+            source_path = uploads / f"source{source_suffix}"
+            cover_path = None
+            video_path = None
+            parts = [(source_path, source_bytes)]
+            # Legacy uploads end in the cover. A separate video always comes last.
+            if cover_bytes is not None or (source_bytes is not None and not separate_video):
+                cover_path = uploads / "cover"
+                parts.append((cover_path, cover_bytes))
+            if separate_video:
+                video_path = uploads / f"video{Path(picture_name).suffix.lower()}"
+                parts.append((video_path, None))
+            result_path = directory / f"result{result_suffix}"
+
             received = await _receive_uploads(request, parts)
             if received == 0:
                 raise HTTPException(status_code=422, detail="请选择一个非空文件")
             if received <= minimum_body:
                 raise HTTPException(status_code=422, detail=missing_part)
 
-            def process():
-                codec = Scrambler(audio_key)
-                if mode == "encode":
-                    encode_file(source_path, result_path, codec, cover=cover_path, video=video_path)
-                    return "hidden" if cover_path else "standard"
-                return decode_file(source_path, result_path, StreamDecoder(codec)).mode
+            work = asyncio.create_task(asyncio.to_thread(
+                _process_upload, mode, audio_key, source_path, result_path, cover_path, video_path,
+            ))
+            processing_tasks.add(work)
+            work.add_done_callback(processing_tasks.discard)
+            carrier_mode = await _wait_for_processing(request, work)
 
-            carrier_mode = await asyncio.to_thread(process)
             job_id = secrets.token_urlsafe(24)
-            downloads[job_id] = {"directory": directory, "path": result_path, "filename": result_name}
-            task = asyncio.create_task(expire_download(job_id, directory))
-            expiry_tasks.add(task)
-            task.add_done_callback(expiry_tasks.discard)
-            keep_result = True
+            expiry = asyncio.get_running_loop().call_later(RESULT_TTL_SECONDS, expire_download, job_id)
+            downloads[job_id] = _Download(result_path, result_name, expiry)
+            directory = None
             return JSONResponse({"id": job_id, "filename": result_name, "carrier_mode": carrier_mode},
                                 headers={"Cache-Control": "no-store"})
-        except HTTPException:
-            raise
+        except ClientDisconnect:
+            raise HTTPException(status_code=400, detail="上传连接已中断") from None
         except FileNotFoundError:
             raise HTTPException(status_code=503, detail="请安装 FFmpeg 并确认 ffmpeg 和 ffprobe 位于 PATH。")
         except ValueError as exc:
@@ -197,8 +283,14 @@ def create_app(token: str, port: int = 8765):
         except OSError as exc:
             raise HTTPException(status_code=500, detail=f"本地文件处理失败：{exc}")
         finally:
-            if not keep_result:
-                shutil.rmtree(directory, ignore_errors=True)
+            if directory is not None:
+                if work is None:
+                    shutil.rmtree(directory, ignore_errors=True)
+                elif work.done():
+                    _discard_abandoned_upload(directory, work)
+                else:
+                    # A disconnected request cannot stop a thread that's still using the files.
+                    work.add_done_callback(partial(_discard_abandoned_upload, directory))
 
     @app.get("/api/download/{job_id}")
     async def download_file(job_id: str, request: Request, token_query: str = Query(default="", alias="token")):
@@ -210,23 +302,13 @@ def create_app(token: str, port: int = 8765):
         result = downloads.pop(job_id, None)
         if result is None:
             raise HTTPException(status_code=404, detail="下载已过期或已使用，请重新处理文件")
-        return FileResponse(
-            result["path"],
-            filename=result["filename"],
+        result.expiry.cancel()
+        return _DownloadResponse(
+            result.path,
+            filename=result.filename,
             media_type="application/octet-stream",
             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"},
-            background=BackgroundTask(shutil.rmtree, result["directory"], ignore_errors=True),
         )
-
-    @app.on_event("shutdown")
-    async def cleanup_downloads():
-        for task in tuple(expiry_tasks):
-            task.cancel()
-        if expiry_tasks:
-            await asyncio.gather(*expiry_tasks, return_exceptions=True)
-        for result in downloads.values():
-            shutil.rmtree(result["directory"], ignore_errors=True)
-        downloads.clear()
 
     @app.websocket("/stream")
     async def stream(ws: WebSocket):

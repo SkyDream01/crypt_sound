@@ -12,7 +12,7 @@ from scipy.signal import resample_poly
 
 from crypt_sound.dsp import HIDDEN_RATE, PILOT_SIZE, RATE, HiddenScrambler, Scrambler, StreamDecoder
 from crypt_sound.media import pcm_chunks, write_pcm
-from test_dsp import music, snr
+from scripts._audio_samples import music, snr
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'userscript' / 'crypt-sound.user.js'
 RUNNER = r'''

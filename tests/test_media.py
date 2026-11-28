@@ -11,8 +11,10 @@ from crypt_sound.media import COVER_NORMALIZE, encode_file, decode_file, pcm_chu
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg') or not shutil.which('ffprobe'), reason='FFmpeg required')
-@pytest.mark.parametrize(('suffix', 'hidden_audio'), [('mp4', None), ('mp4', 'alac'), ('mkv', 'pcm_s24le')])
-def test_video_replaces_all_audio_and_roundtrip(tmp_path, suffix, hidden_audio):
+@pytest.mark.parametrize(('suffix', 'hidden_audio'), [
+    ('mp4', None), ('mkv', None), ('mp4', 'alac'), ('mkv', 'pcm_s24le'),
+])
+def test_video_replaces_all_audio_and_roundtrip(tmp_path, monkeypatch, suffix, hidden_audio):
     source = tmp_path / 'source.mp4'
     output = tmp_path / f'carrier.{suffix}'
     restored = tmp_path / 'restored.wav'
@@ -21,7 +23,13 @@ def test_video_replaces_all_audio_and_roundtrip(tmp_path, suffix, hidden_audio):
                     '-map','0:v','-map','1:a','-map','1:a','-c:v','libx264','-c:a','aac',str(source)],check=True)
     codec = Scrambler('media-test')
     cover = source if hidden_audio else None
-    encode_file(source, output, codec, cover=cover)
+
+    def reject_intermediate_wav(*args, **kwargs):
+        pytest.fail('Video encoding should stream PCM directly to FFmpeg')
+
+    with monkeypatch.context() as patch:
+        patch.setattr('crypt_sound.media.write_pcm', reject_intermediate_wav)
+        encode_file(source, output, codec, cover=cover)
     info = json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(output)]))
     assert [s['codec_type'] for s in info['streams']] == ['video','audio']
     audio = info['streams'][1]
@@ -29,12 +37,68 @@ def test_video_replaces_all_audio_and_roundtrip(tmp_path, suffix, hidden_audio):
     assert (audio['codec_name'], audio['sample_rate'], audio['channels']) == (hidden_audio or 'aac', str(rate), 2)
     if hidden_audio:
         assert audio['bits_per_raw_sample'] == '24'
+        wav = tmp_path / 'reference.wav'
+        encode_file(source, wav, codec, cover=cover)
+        np.testing.assert_array_equal(
+            np.concatenate(list(pcm_chunks(output, rate))),
+            np.concatenate(list(pcm_chunks(wav, rate))),
+        )
     decoder = decode_file(output, restored, StreamDecoder(codec))
     assert decoder.mode == ('hidden' if hidden_audio else 'standard')
     assert decoder.packets == 2
     assert len(np.concatenate(list(pcm_chunks(restored)))) == 2 * RATE
+    before = output.read_bytes()
     with pytest.raises(FileExistsError):
         encode_file(source, output, codec)
+    assert output.read_bytes() == before
+
+
+@pytest.mark.skipif(not shutil.which('ffmpeg'), reason='FFmpeg required')
+@pytest.mark.parametrize('fail_in_encoder', [False, True])
+def test_failed_video_encoding_reaps_muxer(tmp_path, monkeypatch, fail_in_encoder):
+    source = tmp_path / 'source.wav'
+    target = tmp_path / 'carrier.mp4'
+    audio = np.zeros((RATE, 2), dtype=np.float32)
+    write_pcm(source, [audio, audio])
+    codec = Scrambler('media-test')
+    picture = source
+    expected_error = subprocess.CalledProcessError
+    if fail_in_encoder:
+        picture = tmp_path / 'picture.mp4'
+        subprocess.run([
+            'ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=size=64x64:rate=10:duration=2',
+            '-c:v', 'libx264', str(picture),
+        ], check=True)
+        original_encode = codec.encode
+        calls = 0
+
+        def encode(packet):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise ValueError('test packet failure')
+            return original_encode(packet)
+
+        monkeypatch.setattr(codec, 'encode', encode)
+        expected_error = ValueError
+
+    real_popen = subprocess.Popen
+    muxers = []
+
+    def track_popen(command, *args, **kwargs):
+        process = real_popen(command, *args, **kwargs)
+        if 'pipe:0' in command:
+            muxers.append(process)
+        return process
+
+    monkeypatch.setattr('crypt_sound.media.subprocess.Popen', track_popen)
+    with pytest.raises(expected_error):
+        encode_file(source, target, codec, video=picture)
+    muxer, = muxers
+    assert muxer.poll() is not None
+    assert muxer.stdin.closed
+    assert not target.exists()
+    assert not list(tmp_path.glob('.crypt-sound-*'))
 
 
 @pytest.mark.skipif(not shutil.which('ffmpeg'), reason='FFmpeg required')

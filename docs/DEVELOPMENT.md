@@ -17,6 +17,8 @@ node --test tests/test_userscript_links.cjs
 
 Linux / macOS 将 Python 路径替换为 .venv/bin/python。缺少 Node.js 会跳过 Python 中的油猴兼容性测试，因此跳过不能作为完整验证通过。
 
+音质基准只需常规项目依赖和 FFmpeg，可独立运行。合成音频和信噪比计算与回归测试共用 `scripts/_audio_samples.py`。基准样本、结果和视频封装的测量方法见[验证说明](VALIDATION.md)。
+
 ## 目录约定
 
 源码放在 crypt_sound/，单文件油猴发布入口放在 userscript/，回归测试放在 tests/，开发工具放在 scripts/，说明文档放在 docs/。
@@ -33,7 +35,7 @@ Python 包版本位于 pyproject.toml，油猴版本位于脚本 @version；两�
 
 源码包包含文档、测试、油猴脚本及启动脚本；wheel 包含 Python 模块、本地网页资源和许可证。油猴通过仓库中的单文件脚本独立安装，不由 pip 安装到 Tampermonkey。
 
-发布前检查源码包和 wheel 中的 LICENSE、元数据与网页资源，在干净环境安装 wheel 后执行 crypt-sound --help。运行完整测试；涉及平台请求或播放行为的改动按[验证说明](VALIDATION.md)复测 B 站链路。发布包不要附带 output/ 中的音频或 private.key。
+发布前检查源码包和 wheel 中的 LICENSE、元数据与网页资源。在仓库外新建虚拟环境并安装 wheel，执行 `crypt-sound --help`，启动 `crypt-sound serve`，检查 `/`、`/client.js` 和 `/capture.js` 均可加载。运行完整测试。涉及平台请求或播放行为的改动按[验证说明](VALIDATION.md)复测 B 站链路。发布包不要附带 output/ 中的音频或 private.key。
 
 ## 文件与参考
 
